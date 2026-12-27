@@ -1,0 +1,64 @@
+import { button, make } from './dom.js';
+import { api, fetchImage } from './host.js';
+import type { Library } from './library.js';
+
+export function directory(s: Library) {
+    if (!s.modal.open || s.abort.signal.aborted || s.loading) return;
+    const pop = s.popup(s.tr('chooseCharacter'), 'pmx-directory');
+    const search = make('input');
+    search.type = 'search';
+    search.placeholder = s.tr('findCharacter');
+    search.setAttribute('aria-label', search.placeholder);
+    const panel = make('div', 'pmx-characters');
+    const characters = api().characters.flatMap(c => {
+        const file = c?.avatar;
+        if (!file || /[\\/\x00-\x1f]/.test(file) || !/\.png$/i.test(file)) return [];
+        const name = c.name || file;
+        return [{ file, name, index: (name + ' ' + file).toLocaleLowerCase() }];
+    });
+    let shown = 0;
+    let matches = characters;
+    const more = button(s.tr('more'), () => paint(), 'caret');
+    function paint() {
+        more.remove();
+        for (const item of matches.slice(shown, shown + 30)) {
+            const path = encodeURIComponent(item.file);
+            const entry = button(item.name, () => {
+                pop.close();
+                s.openCard(async signal => {
+                    if (!api().characters.some(c => c?.avatar === item.file)) throw new Error('missing');
+                    return fetchImage('/characters/' + path, signal, 'badPng');
+                }, item.file);
+            }, undefined, 'pmx-character');
+            entry.title = item.file;
+            const img = make('img');
+            img.alt = '';
+            img.loading = 'lazy';
+            img.src = '/thumbnail?type=avatar&file=' + path;
+            const text = entry.querySelector('span')!;
+            text.append(make('small', '', item.file));
+            entry.prepend(img);
+            panel.append(entry);
+        }
+        shown += 30;
+        if (!matches.length) panel.append(make('p', 'pmx-muted', s.tr('noCharacters')));
+        if (shown < matches.length) panel.append(more);
+    }
+    let last = '';
+    const filter = () => {
+        const value = search.value.trim().toLocaleLowerCase();
+        if (value === last) return;
+        last = value;
+        shown = 0;
+        matches = value ? characters.filter(c => c.index.includes(value)) : characters;
+        panel.replaceChildren();
+        panel.scrollTop = 0;
+        paint();
+    };
+    search.addEventListener('input', event => { if (!(event as InputEvent).isComposing) filter(); });
+    search.addEventListener('compositionend', filter);
+    pop.append(search, panel);
+    pop.showModal();
+    paint();
+    search.focus();
+}

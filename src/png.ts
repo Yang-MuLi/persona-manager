@@ -1,0 +1,454 @@
+import { extract, forCharacter, imageLimit, type BackupFrame, type Profile } from './profile.js';
+import type { Book } from './lore.js';
+import type { ImageFormat, Job, Output } from './worker.js';
+
+const header = [137, 80, 78, 71, 13, 10, 26, 10];
+const letters = new TextDecoder('ascii');
+const utf8 = new TextDecoder('utf-8', { fatal: true });
+const maxEncoded = 8 * 1024 * 1024;
+export const inputLimit = imageLimit;
+const maxPixels = 20_000_000;
+const portraitLimit = 3 * 1024 * 1024;
+const polynomial = 0xedb88320;
+// 同一 CRC-32，多 3 KiB 表，每轮处理四个字节。独立的块仍逐一校验。
+const crc = new Uint32Array(1024);
+for (let n = 0; n < 256; n++) {
+    let value = n;
+    for (let pos = n; pos < crc.length; pos += 256) {
+        for (let bit = 0; bit < 8; bit++) value = (value >>> 1) ^ (value & 1 ? polynomial : 0);
+        crc[pos] = value;
+    }
+}
+function checksum(view: DataView, start: number, end: number, previous = 0): number {
+    let state = ~previous, i = start;
+    for (; i + 4 <= end; i += 4) {
+        const x = state ^ view.getUint32(i, true);
+        state = crc[768 + (x & 255)]! ^ crc[512 + ((x >>> 8) & 255)]! ^
+            crc[256 + ((x >>> 16) & 255)]! ^ crc[x >>> 24]!;
+    }
+    for (; i < end; i++) state = (state >>> 8) ^ crc[(view.getUint8(i) ^ state) & 255]!;
+    return ~state >>> 0;
+}
+
+// ZIP 校验整张 PNG，PNG 块只校验「类型 + 内容」。拼接时补上两侧各 4 字节的长度和校验值，
+// 中间直接合并刚验证过的 CRC，不为备份再读一次大图。参照 zlib 的 crc32_combine。
+const shifts: Uint32Array[] = [];
+const word = new DataView(new ArrayBuffer(4));
+function applyShift(columns: Uint32Array, value: number) {
+    let result = 0;
+    for (let i = 0; value; value >>>= 1, i++) if (value & 1) result ^= columns[i]!;
+    return result >>> 0;
+}
+function appendChunk(previous: number, size: number, sum: number) {
+    word.setUint32(0, size);
+    let prefix = checksum(word, 0, 4, previous);
+    // 第 i 张表推进 2^i 个字节。只有备份才按需生成，32 MiB 输入上限下共用不到 4 KiB。
+    for (let n = size + 4, i = 0; n; n >>>= 1, i++) {
+        if (i === shifts.length) {
+            const last = shifts[i - 1];
+            shifts.push(last ? last.map(bit => applyShift(last, bit)) :
+                Uint32Array.from({ length: 32 }, (_, j) => ((1 << j) >>> 8) ^ crc[(1 << j) & 255]!));
+        }
+        if (n & 1) prefix = applyShift(shifts[i]!, prefix);
+    }
+    word.setUint32(0, sum);
+    return checksum(word, 0, 4, prefix ^ sum);
+}
+
+export function isPng(bytes: Uint8Array): boolean {
+    return header.every((n, i) => bytes[i] === n);
+}
+
+export function checkDimensions(w: number, h: number) {
+    if (!Number.isInteger(w) || !Number.isInteger(h) ||
+        w < 1 || h < 1 || w > 12288 || h > 12288 || w * h > maxPixels) throw new Error('dimensions');
+}
+
+// JPEG 的 APP 段可能很长，只跳到下一段读取标记。WebP 三种首块都把尺寸放在前 30 字节内。
+export async function photoFormat(blob: Blob): Promise<ImageFormat> {
+    if (blob.size > inputLimit) throw new Error('tooLarge');
+    const windowAt = async (start: number) => new DataView(await blob.slice(start, start + 4096).arrayBuffer());
+    let view = await windowAt(0);
+    if (isPng(new Uint8Array(view.buffer))) {
+        if (view.byteLength < 33) throw new Error('badPng');
+        checkDimensions(view.getUint32(16), view.getUint32(20));
+        return 'png';
+    }
+    if (view.byteLength >= 12 && view.getUint32(0) === 0x52494646 && view.getUint32(8) === 0x57454250) {
+        if (view.byteLength < 25 || view.getUint32(4, true) + 8 > blob.size) throw new Error('badPng');
+        const chunk = view.getUint32(12);
+        if (chunk === 0x5650384c && view.getUint8(20) === 0x2f) { // VP8L
+            const bits = view.getUint32(21, true);
+            checkDimensions(1 + (bits & 0x3fff), 1 + ((bits >>> 14) & 0x3fff));
+        } else if (chunk === 0x56503858 && view.byteLength >= 30) { // VP8X
+            const read24 = (i: number) => view.getUint16(i, true) + (view.getUint8(i + 2) << 16);
+            checkDimensions(1 + read24(24), 1 + read24(27));
+        } else if (chunk === 0x56503820 && view.byteLength >= 30 &&
+                   view.getUint8(23) === 0x9d && view.getUint16(24) === 0x012a) { // VP8
+            checkDimensions(view.getUint16(26, true) & 0x3fff, view.getUint16(28, true) & 0x3fff);
+        } else throw new Error('badPng');
+        return 'webp';
+    }
+    if (view.byteLength < 3 || view.getUint16(0) !== 0xffd8 || view.getUint8(2) !== 0xff) throw new Error('photoType');
+    let offset = 2, base = 0;
+    for (let markers = 0; markers < 8192 && offset + 9 <= blob.size;) {
+        if (offset - base + 9 > view.byteLength) {
+            base = offset;
+            view = await windowAt(base);
+        }
+        const p = offset - base;
+        if (view.getUint8(p) !== 255) break;
+        const code = view.getUint8(p + 1);
+        if (code === 255) {
+            // 填充字节可能跨窗口。保留末尾的 FF 给下一个标记，不占用段数上限。
+            let last = p + 1;
+            while (last + 1 < view.byteLength && view.getUint8(last + 1) === 255) last++;
+            offset = base + last;
+            continue;
+        }
+        markers++;
+        if (code === 1 || (code >= 0xd0 && code <= 0xd7)) { offset += 2; continue; }
+        if (code === 0 || code === 0xd9 || code === 0xda || code === 0xd8) break;
+        const length = view.getUint16(p + 2);
+        if (length < 2 || offset + 2 + length > blob.size) break;
+        if (code >= 0xc0 && code <= 0xcf && code !== 0xc4 && code !== 0xc8 && code !== 0xcc) {
+            if (length < 8) break;
+            checkDimensions(view.getUint16(p + 7), view.getUint16(p + 5));
+            return 'jpg';
+        }
+        offset += 2 + length;
+    }
+    throw new Error('badPng');
+}
+
+export async function checkPhoto(blob: Blob): Promise<'png' | 'photo'> {
+    return (await photoFormat(blob)) === 'png' ? 'png' : 'photo';
+}
+
+const encoder = new TextEncoder();
+
+function packet(person: Profile, book?: Book, frame?: BackupFrame): Uint8Array<ArrayBuffer> {
+    const json = encoder.encode(JSON.stringify(forCharacter(person, book, frame)));
+    if (json.length > maxEncoded * 0.75) throw new Error('tooMuchText');
+    const output = new Uint8Array(18 + 4 * Math.ceil(json.length / 3));
+    output.set([116, 69, 88, 116, 99, 104, 97, 114, 97, 0], 4); // tEXt + chara + NUL
+    // 每段为三字节的整倍数，直接写进最终 tEXt 块，避免在内存中拼整串 Base64。
+    for (let offset = 0, pos = 14; offset < json.length; offset += 12288, pos += 16384) {
+        const part = json.subarray(offset, offset + 12288) as Uint8Array & { toBase64?(): string };
+        const text = part.toBase64?.() ?? btoa(Reflect.apply(String.fromCharCode, null, part));
+        encoder.encodeInto(text, output.subarray(pos));
+    }
+    const view = new DataView(output.buffer);
+    view.setUint32(0, output.length - 12);
+    view.setUint32(output.length - 4, checksum(view, 4, output.length - 4));
+    return output;
+}
+
+function binaryBytes(text: string) {
+    const modern = Uint8Array as typeof Uint8Array & { fromBase64?(source: string): Uint8Array<ArrayBuffer> };
+    if (modern.fromBase64) return modern.fromBase64(text);
+    const binary = atob(text);
+    const bytes = new Uint8Array(binary.length);
+    for (let k = 0; k < binary.length; k++) bytes[k] = binary.charCodeAt(k);
+    return bytes;
+}
+
+function decode(payload: Uint8Array) {
+    if (payload.length > maxEncoded) throw new Error('tooMuchText');
+    let obj: unknown;
+    try {
+        obj = JSON.parse(utf8.decode(binaryBytes(letters.decode(payload))));
+    } catch { throw new Error('badText'); }
+    return extract(obj);
+}
+
+// 重新组合图像时仅保留像素与显示所需的块。第三方卡的备注、EXIF 和未知数据不会被再次导出。
+const keep = new Set(['IHDR', 'PLTE', 'sRGB', 'gAMA', 'cHRM', 'tRNS', 'sBIT', 'IDAT']);
+type Block = Uint8Array<ArrayBuffer>;
+type Range = [number, number];
+type Layout = {
+    spans: Range[]; bytes: number; card: Range | undefined; resize: ImageBitmapOptions | undefined;
+    width: number; height: number; hasExif: boolean; prefixCrc: number | undefined; endCrc: number;
+};
+
+// 只在两轴都能精确整除时交给解码器缩放。其他比例沿用画布采样，避免透明边缘和纹理变化。
+function resizeHint(w: number, h: number): ImageBitmapOptions | undefined {
+    checkDimensions(w, h);
+    const by = Math.max(w, h) / 1024;
+    if ((by === 2 || by === 4 || by === 8) && w % by === 0 && h % by === 0) {
+        return { resizeWidth: w / by, resizeHeight: h / by, resizeQuality: 'low' };
+    }
+    return undefined;
+}
+
+// 内存和流式读取共用同一个校验器。只保存区间及跨块的短头部，不积攒像素。
+function* scan(total: number, archive: boolean): Generator<void, Layout, Block> {
+    if (total > inputLimit) throw new Error('tooLarge');
+    const scratch = new Uint8Array(16);
+    const head = new DataView(scratch.buffer);
+    let block: Block = yield;
+    let pos = 0;
+    function* take(length: number, at = 0): Generator<void, void, Block> {
+        while (length > 0) {
+            if (pos === block.length) { block = yield; pos = 0; }
+            const n = Math.min(length, block.length - pos);
+            scratch.set(block.subarray(pos, pos + n), at);
+            pos += n;
+            at += n;
+            length -= n;
+        }
+    }
+    yield* take(8);
+    if (!isPng(scratch)) throw new Error('badPng');
+    let prefixCrc = archive ? checksum(head, 0, 8) : undefined;
+    let width = 0, height = 0, hasExif = false;
+    const spans: Range[] = [];
+    const slots = new Map<string, Range>();
+    let resize: ImageBitmapOptions | undefined;
+    let offset = 8, sections = 0, pixelBytes = 0, keptFrom = 0, bytes = 0;
+    while (offset + 12 <= total) {
+        // 在满 8192 块的图片里写卡时会新增一个 tEXt。只为已识别的卡片数据预留这一个位置。
+        if (++sections > 8192 + (slots.size ? 1 : 0)) throw new Error('badPng');
+        yield* take(8);
+        const size = head.getUint32(0);
+        const begin = offset + 8, end = begin + size;
+        if (end + 4 > total) throw new Error('badPng');
+        const type = letters.decode(scratch.subarray(4, 8));
+        const prefix = type === 'IHDR' ? Math.min(size, 8) : type === 'tEXt' ? Math.min(size, 6) : 0;
+        if (prefix) yield* take(prefix, 8);
+        let sum = checksum(head, 4, 8 + prefix);
+        for (let left = size - prefix; left > 0;) {
+            if (pos === block.length) { block = yield; pos = 0; }
+            const n = Math.min(left, block.length - pos);
+            sum = checksum(new DataView(block.buffer, block.byteOffset, block.length), pos, pos + n, sum);
+            pos += n;
+            left -= n;
+        }
+        yield* take(4);
+        if (sum !== head.getUint32(0)) throw new Error('badCrc');
+        if (sections === 1 && type !== 'IHDR') throw new Error('badPng');
+        if (type === 'IHDR') {
+            if (sections !== 1 || size !== 13) throw new Error('badPng');
+            width = head.getUint32(8);
+            height = head.getUint32(12);
+            resize = resizeHint(width, height);
+        }
+        if (type === 'tEXt') {
+            const keyword = scratch.subarray(8, 8 + prefix);
+            const cut = keyword.indexOf(0);
+            if (cut > 0) {
+                const key = letters.decode(keyword.subarray(0, cut)).toLowerCase();
+                if (key === 'chara' || key === 'ccv3') {
+                    if (slots.has(key)) throw new Error('duplicate');
+                    slots.set(key, [begin + cut + 1, end]);
+                }
+            }
+        }
+        if (type === 'eXIf') hasExif = true;
+        if (type === 'IDAT') pixelBytes += size;
+        if (keep.has(type)) {
+            if (prefixCrc !== undefined) prefixCrc = appendChunk(prefixCrc, size, sum);
+        } else {
+            if (keptFrom < offset) {
+                spans.push([keptFrom, offset]);
+                bytes += offset - keptFrom;
+            }
+            keptFrom = end + 4;
+        }
+        if (type === 'IEND') {
+            if (size || !pixelBytes || end + 4 !== total) throw new Error('badPng');
+            return { spans, bytes, width, height, hasExif, resize, card: slots.get('ccv3') ?? slots.get('chara'),
+                prefixCrc, endCrc: sum };
+        }
+        offset = end + 4;
+    }
+    throw new Error('badPng');
+}
+
+function compose(layout: Layout, total: number, part: (start: number, end: number) => BlobPart) {
+    const { spans, bytes, width, height, prefixCrc, endCrc } = layout;
+    const pictures = spans.map(([start, end]) => part(start, end));
+    const tail = part(total - 12, total);
+    const matches = (frame: BackupFrame) => frame.width === width && frame.height === height;
+    function save(profile: Profile, book?: Book, frame?: BackupFrame): Output {
+        if (frame && !matches(frame)) throw new Error('artMissing');
+        const data = packet(profile, book, frame);
+        if (bytes + data.length + 12 > inputLimit) throw new Error('tooLarge');
+        const png = new Blob([...pictures, data, tail], { type: 'image/png' });
+        if (prefixCrc === undefined) return { png };
+        const sum = new DataView(data.buffer).getUint32(data.length - 4);
+        const withCard = appendChunk(prefixCrc, data.length - 12, sum);
+        return { png, crc32: appendChunk(withCard, 0, endCrc) };
+    }
+    function image(profile?: Profile, book?: Book, frame?: BackupFrame) {
+        return profile ? save(profile, book, frame).png : new Blob([...pictures, tail], { type: 'image/png' });
+    }
+    return { hasExif: layout.hasExif, matches, save, image };
+}
+
+export function inspectPng(buffer: ArrayBuffer, source?: Blob, archive = false) {
+    const bytes = new Uint8Array(buffer);
+    if (source && source.size !== bytes.length) throw new Error('badPng');
+    const it = scan(bytes.length, archive);
+    it.next();
+    const step = it.next(bytes);
+    if (!step.done) throw new Error('badPng');
+    const { card } = step.value;
+    return {
+        resize: step.value.resize,
+        ...compose(step.value, bytes.length, (a, b) => source ? source.slice(a, b) : bytes.subarray(a, b)),
+        read() {
+            if (!card) throw new Error('notCard');
+            return decode(bytes.subarray(...card));
+        },
+    };
+}
+
+function pngReader(stream: ReadableStream<Block>) {
+    // 支持 BYOB 的浏览器把同一块内存交回来，重复使用它。旧浏览器可用默认流。
+    try {
+        const reader = stream.getReader({ mode: 'byob' });
+        return { reader, buffer: new Uint8Array(512 * 1024) };
+    } catch {
+        return { reader: stream.getReader(), buffer: undefined };
+    }
+}
+
+async function scanStream(source: Blob, archive: boolean) {
+    const it = scan(source.size, archive);
+    it.next();
+    const input = pngReader(source.stream());
+    try {
+        for (;;) {
+            const { value, done } = input.buffer ? await input.reader.read(input.buffer) : await input.reader.read();
+            if (done) throw new Error('badPng');
+            const step = it.next(value);
+            if (step.done) return step.value;
+            if (input.buffer) input.buffer = new Uint8Array(value.buffer);
+        }
+    } finally {
+        void input.reader.cancel().catch(() => {});
+        input.reader.releaseLock();
+    }
+}
+
+export async function inspectFile(source: Blob, archive = false) {
+    const layout = await scanStream(source, archive);
+    return {
+        resize: layout.resize,
+        ...compose(layout, source.size, (a, b) => source.slice(a, b)),
+        async read() {
+            const { card } = layout;
+            if (!card) throw new Error('notCard');
+            if (card[1] - card[0] > maxEncoded) throw new Error('tooMuchText');
+            return decode(new Uint8Array(await source.slice(...card).arrayBuffer()));
+        },
+    };
+}
+
+async function decodeBitmap(blob: Blob, resize?: ImageBitmapOptions) {
+    if (resize) {
+        try { return await createImageBitmap(blob, resize); }
+        catch (error) {
+            if (!(error instanceof TypeError || (error instanceof Error && error.name === 'NotSupportedError'))) {
+                throw new Error('badPng');
+            }
+        }
+    }
+    return createImageBitmap(blob).catch(() => { throw new Error('badPng'); });
+}
+
+type PhotoJob = Job & { kind: 'prepare' | 'crop' | 'save' };
+
+function draw(bitmap: ImageBitmap, job?: PhotoJob) {
+    const crop = job?.kind === 'crop' ? job.crop : undefined;
+    const edge = crop ? 512 : job?.kind === 'save' ? Infinity : 1024;
+    const w = crop?.size ?? bitmap.width, h = crop?.size ?? bitmap.height;
+    const ratio = Math.min(1, edge / Math.max(w, h));
+    const width = Math.max(1, Math.round(w * ratio)), height = Math.max(1, Math.round(h * ratio));
+    const pad = job?.kind === 'crop' && job.nativeFrame ? Math.ceil(height / 4) : 0;
+    const canvas = new OffscreenCanvas(width, height + pad * 2);
+    const paint = canvas.getContext('2d');
+    if (!paint) throw new Error('badPng');
+    if (job && ratio < 1) paint.imageSmoothingQuality = 'high';
+    if (crop) paint.drawImage(bitmap, crop.x, crop.y, w, h, 0, pad, width, height);
+    else paint.drawImage(bitmap, 0, 0, width, height);
+    if (pad && 'filter' in paint) {
+        // 原生 2:3 缩略图再居中显示成正方形。仅用框内像素柔化上下留边，竖版主题也不会看到框外画面。
+        const blur = Math.max(1, Math.ceil(width / 20)), bleed = 3 * blur;
+        paint.beginPath();
+        paint.rect(0, 0, width, pad);
+        paint.rect(0, pad + height, width, pad);
+        paint.clip();
+        paint.filter = 'blur(' + blur + 'px)';
+        paint.drawImage(canvas, 0, pad, width, height, -bleed, -bleed, width + 2 * bleed, canvas.height + 2 * bleed);
+    }
+    return canvas;
+}
+
+// 预览和框选都基于解码器已转正的原图。选框按原图像素传递，头像只重采样一次。
+export async function renderPhoto(job: PhotoJob, format: ImageFormat): Promise<Output> {
+    const crop = job.kind === 'crop' ? job.crop : undefined;
+    if (job.kind === 'crop' && (!crop || !Number.isInteger(crop.x) || !Number.isInteger(crop.y) ||
+        !Number.isInteger(crop.size) || crop.size < 1 || crop.x < 0 || crop.y < 0)) throw new Error('dimensions');
+    const bitmap = await decodeBitmap(job.image, { imageOrientation: 'from-image' });
+    const { width, height } = bitmap;
+    let canvas: OffscreenCanvas;
+    try {
+        checkDimensions(width, height);
+        if (crop && (crop.x + crop.size > width || crop.y + crop.size > height)) throw new Error('dimensions');
+        canvas = draw(bitmap, job);
+    } finally { bitmap.close(); }
+    const png = await canvas.convertToBlob({ type: 'image/png' });
+    if (png.size > inputLimit) throw new Error('tooLarge');
+    return job.kind === 'prepare' ? { png, width, height, format } : { png };
+}
+
+export async function compact(blob: Blob, preserve: boolean, resize?: ImageBitmapOptions): Promise<Blob> {
+    // 解码前检查文件头，解码完成后仍校验实际像素。忽略缩放参数的浏览器也会走画布缩放。
+    const bitmap = await decodeBitmap(blob, resize);
+    let canvas: OffscreenCanvas;
+    try {
+        checkDimensions(bitmap.width, bitmap.height);
+        if (preserve && !resize && Math.max(bitmap.width, bitmap.height) <= 1024 && blob.size <= portraitLimit) return blob;
+        canvas = draw(bitmap);
+    } finally { bitmap.close(); }
+    // 编码时不再占用原始大位图。
+    return canvas.convertToBlob({ type: 'image/png' });
+}
+
+type Chunks = ReturnType<typeof inspectPng> | Awaited<ReturnType<typeof inspectFile>>;
+
+// 手选立绘先按解码器显示的方向取景。丢弃 eXIf 前要先转正像素，180° 时不能靠宽高判断。
+export function needsOrientation(job: Job, chunks: Chunks) {
+    return job.kind === 'save' && job.fullResolution && chunks.hasExif;
+}
+
+async function snapshot(png: Blob) {
+    return new Blob([await png.arrayBuffer()], { type: 'image/png' });
+}
+
+export async function finishPng(job: Job, chunks: Chunks, streamed = false): Promise<Output> {
+    if (job.kind === 'save') {
+        const result = chunks.save(job.person, job.book, job.archive?.frame);
+        const { png } = result;
+        // 仅在剥去大量冗余数据后复制小结果，避免下载链接长时间占用整张原图。
+        if (streamed && png.size <= portraitLimit && png.size * 4 <= job.image.size) result.png = await snapshot(png);
+        return result;
+    }
+    const card = job.kind === 'open' ? await chunks.read() : undefined;
+    const input = chunks.image();
+    let png = await compact(input, true, chunks.resize);
+    // 小头像的切片可能拖住整张大卡，来自本机文件或角色列表的草稿都需要独立快照。
+    if (streamed && png === input) png = await snapshot(png);
+    // 只认备份卡中与真实图像一致的取景信息。普通成品卡、尺寸已变的转存卡都沿用原来的预览。
+    if (card?.backupFrame) {
+        const { width, height, crop } = card.backupFrame;
+        if (chunks.matches(card.backupFrame)) {
+            const avatar = await renderPhoto({ kind: 'crop', image: input, crop, nativeFrame: true }, 'png');
+            return { card, png: avatar.png, artwork: { image: input, preview: png, width, height, crop } };
+        }
+        delete card.backupFrame;
+    }
+    return card ? { card, png } : { png };
+}

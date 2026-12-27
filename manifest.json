@@ -1,0 +1,15 @@
+{
+  "display_name": "Persona Manager · 用户设定管理器",
+  "loading_order": 125,
+  "requires": [],
+  "optional": [],
+  "js": "dist/main.js",
+  "css": "ui.css",
+  "author": "Persona Manager contributors",
+  "version": "0.1.8",
+  "hooks": {
+    "activate": "mount",
+    "disable": "unmount",
+    "delete": "unmount"
+  }
+}
