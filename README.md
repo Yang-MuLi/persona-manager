@@ -2,7 +2,7 @@
 
 SillyTavern 的用户设定管理扩展。以酒馆原生 Persona 为数据源。点顶部笑脸即可浏览、搜索、切换和编辑自己的身份，也能在用户设定与 AI 角色之间共用一张 PNG。支持简体中文和英语。
 
-[English](#english) · [MIT](LICENSE)
+[English](#english) · [MIT + NO CLAUDE · MITNC-1.0](LICENSE)
 
 ## 安装
 
@@ -149,10 +149,12 @@ python -B tests/package_test.py
 python tools/package.py
 ```
 
-Use `npm run watch` during development. Run `node tests/example.mjs` to create synthetic local fixtures. Packaging uses Python 3.10+ and the project's existing TypeScript compiler. It rebuilds from the exact source list, compacts temporary files with the pinned Terser version, checks module references and reruns the tests on the installable code. The local development build stays readable. The installer contains the entry point, compiled modules, stylesheet, locale files, README and MIT license. Neither ZIP contains local user data.
+Use `npm run watch` during development. Run `node tests/example.mjs` to create synthetic local fixtures. Packaging uses Python 3.10+ and the project's existing TypeScript compiler. It rebuilds from the exact source list, compacts temporary files with the pinned Terser version, checks module references and reruns the tests on the installable code. The local development build stays readable. The installer contains the entry point, compiled modules, stylesheet, locale files, README and MITNC-1.0 license. Neither ZIP contains local user data.
 
 For an offline Git rehearsal, pass `--git-dir releases/preview.git` to the packager. It creates a separate local bare repository. Its default branch is `release`, while `main` holds the matching sources. It never pushes or changes the checkout's Git history.
 
 ## License
 
-The original code in this project is licensed under the MIT License. SillyTavern, other extensions, and imported content retain their respective licenses. None of those products or materials is distributed with this package.
+本项目原创部分采用 [MIT + NO CLAUDE 许可协议（MITNC-1.0）](LICENSE)。源码公开，使用和再分发须遵守第 2 节的排除条款。酒馆、第三方依赖和导入的内容各自沿用原许可。
+
+The original work in this repository is available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). This source-available license includes the exclusions in Section 2. SillyTavern, other extensions, and imported content retain their respective licenses. None of those products or materials is distributed with this package.

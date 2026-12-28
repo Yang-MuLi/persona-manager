@@ -118,7 +118,8 @@ def gather():
     require(version == pkg["version"] == locked["version"] == locked["packages"][""]["version"]
             and re.fullmatch(r"\d+\.\d+\.\d+", version),
             "Version mismatch")
-    require(pkg["license"] == "MIT" and pkg["name"] == SLUG and not pkg.get("dependencies"), "Package metadata")
+    require(pkg["license"] == locked["packages"][""]["license"] == "SEE LICENSE IN LICENSE" and pkg["name"] == SLUG and not pkg.get("dependencies"), "Package metadata")
+    require(b"SPDX-License-Identifier: LicenseRef-MITNC-1.0" in files["LICENSE"], "License mismatch")
     pin = pkg["devDependencies"]["typescript"]
     compiler = ROOT / "node_modules/typescript/bin/tsc"
     require(compiler.is_file(), "First run npm ci --include=dev --ignore-scripts and npm run check")
