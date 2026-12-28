@@ -10,7 +10,11 @@ export function chooseCrop(s: Library, image: Preview, initial?: Crop): Promise<
     const signal = s.abort.signal;
     if (signal.aborted || ![width, height].every(n => Number.isSafeInteger(n) && n > 0)) return Promise.resolve(null);
     const max = Math.min(width, height);
-    const min = Math.max(1, Math.min(32, Math.floor(max / 12)));
+    // 缩小封面上的取景可能小于新建选框的常规下限，打开后直接确认也要保留原位置。
+    const restored = initial && [initial.x, initial.y, initial.size].every(Number.isSafeInteger) &&
+        initial.x >= 0 && initial.y >= 0 && initial.size >= 1 &&
+        initial.x + initial.size <= width && initial.y + initial.size <= height ? initial : undefined;
+    const min = Math.max(1, Math.min(32, Math.floor(max / 12), restored?.size ?? max));
     const portrait = height > width * 1.2;
     const side = clamp(max * (portrait ? .56 : .92), min, max);
     const start = { x: (width - side) / 2, y: portrait ? height * .055 : (height - side) / 2, size: side };
@@ -136,7 +140,7 @@ export function chooseCrop(s: Library, image: Preview, initial?: Crop): Promise<
     const use = button(s.tr('cropUse'), () => pop.close('apply'), 'check', 'pmx-primary');
     foot.append(reset, button(s.tr('cancel'), () => pop.close()), use);
     pop.append(layout, foot);
-    place(initial && [initial.x, initial.y, initial.size].every(Number.isFinite) ? initial : start);
+    place(restored ?? start);
     use.disabled = true;
     art.onload = () => { use.disabled = false; };
     art.onerror = () => { if (pop.open) { pop.close(); s.note(s.tr('photoFail'), true); } };

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { crc32, inflateSync } from 'node:zlib';
-import { checkPhoto, checkDimensions, compact, finishPng, inputLimit, inspectFile, inspectPng, isPng } from '../dist/png.js';
+import { crc32, deflateSync, inflateSync } from 'node:zlib';
+import { checkPhoto, checkDimensions, compact, finishPng, inputLimit, inspectFile, inspectPng, isPng, readPng } from '../dist/png.js';
 import { emptyProfile, selectText, turn } from '../dist/profile.js';
 import { normalizeBook, orientBook } from '../dist/lore.js';
 import { chunk, exact, png, tag } from './fixtures.mjs';
@@ -74,6 +74,175 @@ test('ccv3 takes priority regardless of chunk order or stale V2 content', () => 
         assert.equal(result.format, 'V3');
         assert.equal(result.profile.name, '新版');
         assert.equal(result.book.entries.length, 2);
+    }
+});
+
+test('a malformed high-priority envelope cannot revive either its own mirror or the other PNG block', async () => {
+    for (const data of [null, false, [], 'not an object']) {
+        const bad = tag('ccv3', { ...v3, name: '旧身份', description: '旧正文', creatorcomment: '旧注释', data });
+        const bytes = png([tag('chara', v2), bad]);
+        assert.throws(() => inspect(bytes).read(), { message: 'badText' });
+        const doc = await inspectFile(segmented(bytes, 1));
+        await assert.rejects(doc.read(), { message: 'badText' });
+    }
+});
+
+test('an exported card never inherits annotations from a differently named PNG mirror', async () => {
+    for (const [key, spec] of [['chara', v2.spec], ['ccv3', v3.spec]]) {
+        const incoming = card([tag(key, { spec, name: '甲', creatorcomment: '旧注释', tags: ['旧标签'],
+            data: { name: '乙', description: '乙的描述' } })]);
+        const output = await work({ kind: 'save', image: new Blob([plain]), person: incoming.profile }, new AbortController().signal);
+        const { data } = standardCard(await unpack(output.png));
+        assert.equal(data.name, '乙');
+        assert.equal(data.description, '乙的描述');
+        assert.equal(data.creator_notes, '');
+        assert.deepEqual(data.tags, []);
+    }
+});
+
+test('a CRC-valid but undecodable pixel stream cannot be exported or archived', async () => {
+    const person = { ...emptyProfile(), name: '校验' };
+    const raw = inflateSync(pixels.subarray(8, -4));
+    const wrongFilter = Buffer.from(raw);
+    wrongFilter[raw.length / 2] = 5;
+    for (const data of [Buffer.from('not zlib'), pixels.subarray(8, -6), deflateSync(raw.subarray(1)),
+        deflateSync(Buffer.concat([raw, Buffer.of(0)])), deflateSync(wrongFilter)]) {
+        const bytes = Buffer.concat([signature, header, chunk('IDAT', data), end]);
+        const image = new Blob([bytes]);
+        // Every fixture has valid PNG chunk lengths and checksums. Failure must come from the pixel stream.
+        assert.doesNotThrow(() => inspect(bytes));
+        await assert.rejects(work({ kind: 'save', image, person }, new AbortController().signal), { message: 'badPng' });
+        for (const chunks of [inspectPng(exact(bytes), image, true), await inspectFile(segmented(bytes, 2), true)]) {
+            await assert.rejects(finishPng({ kind: 'save', image, person, archive: {} }, chunks), { message: 'badPng' });
+        }
+    }
+});
+
+test('a single export verifies the expected image size before checking or writing pixels', async () => {
+    const person = { ...emptyProfile(), name: '校验' };
+    const expectedSize = { width: 5, height: 4, format: 'png' };
+    for (const bytes of [plain, Buffer.concat([signature, header, chunk('IDAT', Buffer.of(0)), end])]) {
+        const image = new Blob([bytes]);
+        await assert.rejects(work({ kind: 'save', image, person, expectedSize }, new AbortController().signal), { message: 'artMissing' });
+    }
+    await assert.rejects(work({ kind: 'save', image: new Blob([plain]), person,
+        expectedSize: { width: 4, height: 4, format: 'jpg' } }, new AbortController().signal), { message: 'artMissing' });
+    const result = await work({ kind: 'save', image: new Blob([plain]), person, expectedSize: { ...expectedSize, width: 4 } },
+        new AbortController().signal);
+    const card = standardCard(await unpack(result.png));
+    assert.equal(card.data.extensions.personaManager.backupFrame, undefined);
+    assert.doesNotMatch(JSON.stringify(card), /expectedSize/);
+});
+
+test('pixel checks preserve split IDATs, packed grayscale and 16-bit channels across row boundaries', async () => {
+    const person = { ...emptyProfile(), name: '像素' };
+    for (const [bits, color, channels] of [[1, 0, 1], [2, 0, 1], [4, 0, 1], [8, 2, 3], [16, 4, 2], [16, 6, 4]]) {
+        const width = 257, height = 67;
+        const ihdr = Buffer.from(header.subarray(8, -4));
+        ihdr.writeUInt32BE(width);
+        ihdr.writeUInt32BE(height, 4);
+        ihdr.set([bits, color], 8);
+        const stride = Math.ceil(width * bits * channels / 8) + 1;
+        const raw = Buffer.alloc(stride * height);
+        for (let i = 0; i < height; i++) raw[i * stride] = i % 5;
+        const data = deflateSync(raw, { level: 0 });
+        const bytes = Buffer.concat([signature, chunk('IHDR', ihdr), chunk('IDAT', data.subarray(0, 1)),
+            chunk('IDAT', Buffer.alloc(0)), chunk('IDAT', data.subarray(1, -3)), chunk('IDAT', data.subarray(-3)), end]);
+        const job = { kind: 'save', person, image: new Blob([bytes]), archive: {} };
+        for (const doc of [inspectPng(exact(bytes), undefined, true), await inspectFile(segmented(bytes, 4093), true)]) {
+            const saved = await finishPng(job, doc);
+            const output = await saved.png.arrayBuffer();
+            assert.equal(saved.crc32, crc32(new Uint8Array(output)));
+            assert.deepEqual(Buffer.from(await inspectPng(output).image().arrayBuffer()), bytes);
+        }
+    }
+});
+
+test('fragmented IDATs are batched without changing the input, output or decompression limit', async t => {
+    const width = 513, height = 389, stride = width * 3 + 1, window = 256 * 1024;
+    const ihdr = Buffer.from(header.subarray(8, -4));
+    ihdr.writeUInt32BE(width);
+    ihdr.writeUInt32BE(height, 4);
+    const raw = Buffer.alloc(stride * height);
+    for (let row = 0; row < height; row++) raw[row * stride] = row % 5;
+    const encode = () => {
+        const z = deflateSync(raw, { level: 0 });
+        // The first window stops between two chunks. Then thousands of one-byte chunks precede a long tail.
+        const boundary = window - 6;
+        const parts = [signature, chunk('IHDR', ihdr), chunk('IDAT', z.subarray(0, boundary)), chunk('IDAT', Buffer.alloc(0))];
+        for (let i = boundary; i < boundary + 2048; i++) parts.push(chunk('IDAT', z.subarray(i, i + 1)));
+        return Buffer.concat([...parts, chunk('IDAT', z.subarray(boundary + 2048)), end]);
+    };
+    const bytes = encode(), buffer = exact(bytes), person = { ...emptyProfile(), name: '分块' };
+    const slices = [], blocks = [];
+    const image = new class extends Blob {
+        slice(a, b) { slices.push(b - a); return super.slice(a, b); }
+    }([bytes]);
+    const native = globalThis.DecompressionStream;
+    t.after(() => { globalThis.DecompressionStream = native; });
+    globalThis.DecompressionStream = class {
+        constructor(format) {
+            const tap = new TransformStream({ transform(chunk, sink) { blocks.push(chunk.length); sink.enqueue(chunk); } });
+            this.writable = tap.writable;
+            this.readable = tap.readable.pipeThrough(new native(format));
+        }
+    };
+    const job = { kind: 'save', image, archive: {}, person };
+    for (const [doc, streamed] of [[inspectPng(buffer, undefined, true), false], [await readPng(image, job), false],
+        [await inspectFile(image, true), true]]) {
+        slices.length = blocks.length = 0;
+        const result = await finishPng(job, doc);
+        assert.ok(blocks.length > 0 && blocks.length < 50 && Math.max(...blocks) <= 16384);
+        if (streamed) assert.ok(slices.length > 0 && slices.length <= 4 && Math.max(...slices) <= window);
+        else assert.deepEqual(slices, []);
+        const output = await result.png.arrayBuffer();
+        assert.equal(result.crc32, crc32(new Uint8Array(output)));
+        assert.deepEqual(Buffer.from(await inspectPng(output).image().arrayBuffer()), bytes);
+        assert.deepEqual(Buffer.from(buffer), bytes);
+    }
+    raw[(height - 1) * stride] = 5;
+    const broken = encode();
+    assert.equal(broken.length, bytes.length);
+    for (const doc of [inspect(broken), await inspectFile(new Blob([broken])), inspectPng(buffer, new Blob([broken]))]) {
+        await assert.rejects(doc.verifyPixels(), { message: 'badPng' });
+    }
+});
+
+test('palette, interlaced and legacy browsers validate clean pixels with one disposable bitmap', async t => {
+    const bitmap = globalThis.createImageBitmap, decompress = globalThis.DecompressionStream;
+    t.after(() => {
+        if (bitmap) globalThis.createImageBitmap = bitmap;
+        else delete globalThis.createImageBitmap;
+        globalThis.DecompressionStream = decompress;
+    });
+    const person = { ...emptyProfile(), name: '像素' };
+    const decoded = [];
+    let closed = 0;
+    globalThis.createImageBitmap = async (image, options) => {
+        const chunks = await unpack(image);
+        decoded.push({ options, types: chunks.map(c => c.type) });
+        inflateSync(Buffer.concat(chunks.filter(c => c.type === 'IDAT').map(c => c.payload)));
+        return { width: 1, height: 1, close() { closed++; } };
+    };
+    const send = bytes => work({ kind: 'save', person, image: new Blob([bytes]) }, new AbortController().signal);
+    for (const indexed of [true, false]) {
+        const ihdr = Buffer.from(header.subarray(8, -4));
+        ihdr.writeUInt32BE(1);
+        ihdr.writeUInt32BE(1, 4);
+        if (indexed) ihdr[9] = 3;
+        else ihdr[12] = 1;
+        await send(Buffer.concat([signature, chunk('IHDR', ihdr), ...(indexed ? [chunk('PLTE', Buffer.of(1, 2, 3))] : []),
+            chunk('IDAT', deflateSync(Buffer.alloc(indexed ? 2 : 4))), tag('chara', v2), end]));
+    }
+    globalThis.DecompressionStream = undefined;
+    await send(png([tag('ccv3', v3)]));
+    await assert.rejects(send(Buffer.concat([signature, header, chunk('IDAT', Buffer.of(0)), end])), { message: 'badPng' });
+    assert.equal(decoded.length, 4);
+    assert.equal(closed, 3);
+    for (const { options, types } of decoded) {
+        assert.equal(options.resizeWidth, 1);
+        assert.equal(options.resizeHeight, 1);
+        assert.ok(!types.includes('tEXt'));
     }
 });
 
@@ -606,7 +775,7 @@ test('a small portrait or compact export sheds the backing storage of a large st
     for(const source of [new Blob([input]),new File([input],'large.png')]) {
         const doc=await inspectFile(source);
         const original=doc.image(), exported=doc.image(person);
-        const chunks={read:doc.read, image:()=>original, save:()=>({png:exported})};
+        const chunks={...doc, image:()=>original, save:()=>({png:exported})};
         const opened=await finishPng({kind:'open',image:source},chunks,true);
         const saved=await finishPng({kind:'save',person,image:source},chunks,true);
         assert.notEqual(opened.png,original);

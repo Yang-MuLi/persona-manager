@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    activate, bindNewBook, current, duplicate, linkFlags, links, list, loadPortrait, portrait,
-    readBook, remove, stillBound, storePerson, toggleLock,
+    activate, bindNewBook, bookTicket, confirmBook, current, duplicate, linkFlags, links, list, loadPortrait, portrait,
+    readBook, refreshConverted, remove, stillBound, storePerson, toggleLock, viewPrefs, remember, setSort, fileSegment,
 } from '../dist/host.js';
 import { boundedRead } from '../dist/jobs.js';
 import { normalizeBook } from '../dist/lore.js';
@@ -311,13 +311,16 @@ test('name matching another avatar cannot redirect a write, delete, copy or sele
     on('get', () => second);
     const item = list().find(i => i.id === first);
     item.user.body = text;
-    await assert.rejects(storePerson(first, item.user, item.world, null), { message: 'missing' });
-    await assert.rejects(remove(first), { message: 'missing' });
-    await assert.rejects(duplicate(first), { message: 'missing' });
-    await assert.rejects(activate(first), { message: 'missing' });
+    await assert.rejects(storePerson(first, item.user, item.world, null), { message: 'avatarCollision' });
+    await assert.rejects(remove(first), { message: 'avatarCollision' });
+    await assert.rejects(duplicate(first), { message: 'avatarCollision' });
+    await assert.rejects(activate(first), { message: 'avatarCollision' });
     assert.equal(calls.length, 4);
     assert.ok(calls.every(c => c.name === 'get' && c.args.persona === first && c.args.field === 'avatar'));
     assert.equal(host.powerUserSettings.persona_descriptions[first].description, 'One');
+    host.powerUserSettings.personas[second] = 'Other';
+    await assert.rejects(activate(first), { message: 'missing' });
+    assert.ok(calls.every(c => c.name === 'get'));
 });
 
 test('missing host features stop the operation before any fallback write or fetch', async t => {
@@ -392,6 +395,98 @@ test('duplicate requires a new id and delete honors cancellation and actual host
     await assert.rejects(remove(second), { message: 'missing' });
 });
 
+test('native conversion refreshes the active book and position only if the new body still matches', async t => {
+    const { host, state } = setup(t);
+    const p = host.powerUserSettings;
+    Object.assign(p, { persona_description_lorebook: 'Library', persona_description_position: 4,
+        persona_description_depth: 7, persona_description_role: 1, persona_description: 'Two' });
+    await refreshConverted(second);
+    assert.equal(p.persona_description_lorebook, 'Library');
+    state.active = second;
+    p.persona_description = 'later edit';
+    await refreshConverted(second);
+    assert.equal(p.persona_description_lorebook, 'Library');
+    p.persona_description = 'Two';
+    await refreshConverted(second);
+    assert.deepEqual([p.persona_description_lorebook, p.persona_description_position,
+        p.persona_description_depth, p.persona_description_role], ['', 0, 2, 0]);
+});
+
+test('partial deletion never marks persona-get fallback as active until a real selection', async t => {
+    const { host, state, on } = setupInfo(t);
+    on('delete', () => {
+        delete host.powerUserSettings.personas[first];
+        on('get', args => args.persona ?? second);
+        throw new Error('refresh interrupted');
+    });
+    on('set', (_, id) => { state.active = id; });
+    assert.equal(await remove(first), true);
+    assert.equal(await current(), '');
+    assert.equal(state.active, first);
+    await activate(second);
+    assert.equal(state.active, second);
+    assert.equal(await current(), second);
+});
+
+test('a successful delete with no successor does not mistake the first new profile for a real switch', async t => {
+    const { host, state, on } = setupInfo(t);
+    const people = host.powerUserSettings.personas;
+    delete people[second];
+    on('get', args => args.persona ?? (people[state.active] ? state.active : Object.keys(people)[0] ?? ''));
+    on('delete', () => { delete people[first]; return 'true'; });
+    assert.equal(await remove(first), true);
+    people[second] = 'Alex';
+    assert.equal(await current(), '');
+    await assert.rejects(toggleLock(second, 'chat'), /missing/);
+    assert.equal(state.active, first);
+    on('set', (_, id) => { state.active = id; });
+    await activate(second);
+    assert.equal(await current(), second);
+});
+
+test('cancelling or failing a delete leaves the original persona usable', async t => {
+    const { state, on } = setupInfo(t);
+    state.request = () => new Response('ok');
+    on('delete', () => 'false');
+    assert.equal(await remove(first), false);
+    assert.equal(await current(), first);
+    on('delete', () => { throw new Error('offline'); });
+    await assert.rejects(remove(first), /offline/);
+    assert.equal(await current(), first);
+});
+
+test('an interrupted duplicate adopts its single synchronous record and keeps the notes and avatar for retry', async t => {
+    const { host, state, on, info } = setupInfo(t, { [first]: { notes: 'keep me' } });
+    const copy = 'copy.png', db = host.powerUserSettings;
+    state.request = () => new Response('avatar');
+    on('duplicate', () => {
+        db.personas[copy] = db.personas[first];
+        db.persona_descriptions[copy] = { ...db.persona_descriptions[first], connections: [] };
+        throw new Error('avatar lost');
+    });
+    const receipt = {};
+    assert.equal(await duplicate(first, receipt), copy);
+    assert.equal(await receipt.photo.text(), 'avatar');
+    assert.equal(receipt.lateFailure, true);
+    assert.deepEqual(info()[copy], info()[first]);
+    on('duplicate', () => {
+        db.personas['other.png'] = 'Unrelated';
+        throw new Error('failed');
+    });
+    await assert.rejects(duplicate(first, {}), /failed/);
+    assert.ok(!info()['other.png']);
+});
+
+test('temporary-persona notice follows native descriptor order after a rename conflict', t => {
+    const { host } = setup(t);
+    const settings = host.powerUserSettings;
+    const records = settings.persona_descriptions;
+    records[second].connections = structuredClone(records[first].connections);
+    settings.persona_descriptions = { [second]: records[second], [first]: records[first] };
+    assert.equal(links(second).temporary, false);
+    assert.equal(links(first).temporary, true);
+});
+
 test('chat locks take precedence over defaults, and group connections replace character context', t => {
     const { host } = setup(t);
     assert.deepEqual(links(first).flags, { default: true, chat: false, character: true });
@@ -423,7 +518,7 @@ test('locks are limited to the active persona and require an observable state ch
     host.characterId = 0;
     on('lock', ({ type }, value) => {
         assert.equal(type, 'chat');
-        assert.equal(value, 'toggle');
+        assert.equal(value, host.chatMetadata.persona ? 'off' : 'on');
         host.chatMetadata.persona = host.chatMetadata.persona ? undefined : first;
     });
     await toggleLock(first, 'chat');
@@ -432,10 +527,118 @@ test('locks are limited to the active persona and require an observable state ch
     assert.equal(links(first).flags.chat, false);
 });
 
+test('a stale action cannot reverse a late lock, change a different chat or target a new group', async t => {
+    const { host, on, calls } = setup(t);
+    let saved = 0;
+    host.saveMetadata = async () => { saved++; };
+    on('lock', (_, value) => { assert.equal(value, 'on'); host.chatMetadata.persona = first; });
+    const menu = links(first);
+    host.chatMetadata.persona = first;
+    await assert.rejects(toggleLock(first, 'chat', menu), /staleAction/);
+    delete host.chatMetadata.persona;
+    host.groupId = 'g2';
+    await assert.rejects(toggleLock(first, 'chat', menu), /staleAction/);
+    await assert.rejects(toggleLock(first, 'character', menu), /staleAction/);
+    host.groupId = null;
+    host.getCurrentChatId = () => 'chapter two';
+    await assert.rejects(toggleLock(first, 'chat', menu), /staleAction/);
+    assert.equal(calls.some(c => c.name === 'lock'), false);
+    await toggleLock(first, 'chat', links(first));
+    assert.equal(saved, 1);
+});
+
+test('a single character or group connection wins over the default, after the chat lock', t => {
+    const { host } = setup(t);
+    host.powerUserSettings.default_persona = second;
+    for (const target of [null, 'g2']) {
+        host.groupId = target;
+        assert.equal(links(first).temporary, false);
+        assert.equal(links(second).temporary, true);
+    }
+    host.chatMetadata.persona = second;
+    assert.equal(links(first).temporary, true);
+    assert.equal(links(second).temporary, false);
+});
+
+test('layout, page size and sorting never enqueue a host save or trigger the native avatar refresh', t => {
+    const { host, saves } = setupInfo(t);
+    const prev = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const map = new Map();
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+        getItem: key => map.get(key), setItem: (key, value) => map.set(key, value),
+    } });
+    t.after(() => prev ? Object.defineProperty(globalThis, 'localStorage', prev) : delete globalThis.localStorage);
+    remember({ grid: false });
+    remember({ perPage: 50 });
+    setSort('desc');
+    assert.deepEqual(viewPrefs(), { grid: false, perPage: 50, order: 'desc' });
+    assert.equal(host.extensionSettings.personaManager.grid, true);
+    assert.equal(saves(), 0);
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw Error('disabled'); } });
+    setSort('asc');
+    assert.deepEqual(viewPrefs(), {});
+    assert.equal(saves(), 0);
+});
+
+test('an untouched over-limit field is not rewritten from its truncated display value', async t => {
+    const notes = 'x'.repeat(256001), tags = Array.from({ length: 129 }, (_, i) => 't' + i);
+    const { info } = setupInfo(t, { [first]: { notes }, [second]: { tags } });
+    const [a, b] = list();
+    await storePerson(first, { ...a.user, tags: ['ok'] }, a.world, null, a);
+    await storePerson(second, { ...b.user, notes: 'ok' }, b.world, null, b);
+    assert.deepEqual(info()[first], { notes, tags: ['ok'] });
+    assert.deepEqual(info()[second], { notes: 'ok', tags });
+    assert.ok(list().every(i => i.invalid));
+});
+
+test('padded names and out-of-range native placement can be repaired to the displayed defaults', async t => {
+    const { host, on, calls } = setup(t);
+    host.powerUserSettings.personas[first] = ' Alex ';
+    const desc = host.powerUserSettings.persona_descriptions[first];
+    desc.depth = 10000;
+    desc.role = 1.5;
+    const old = list()[0];
+    assert.deepEqual([old.user.depth, old.user.role, old.invalid], [10000, 1.5, true]);
+    on('update', () => first);
+    await storePerson(first, { ...old.user, title: 'Edited' }, old.world, null, old);
+    assert.deepEqual(calls.at(-1).args, { persona: first, title: 'Edited' });
+    await storePerson(first, { ...old.user, name: 'Alex', depth: 2, role: 0 }, old.world, null, old);
+    assert.deepEqual(calls.at(-1).args, { persona: first, name: 'Alex', descriptionDepth: '2', descriptionRole: '0' });
+});
+
+test('percent signs survive both host file decoders while thumbnail queries use one', () => {
+    for (const id of ['A%20B.png', '100%.png', '100%25.png', '中文 #1.png', 'A B.png']) {
+        assert.equal(decodeURIComponent(decodeURIComponent(fileSegment(id))), id);
+        assert.equal(decodeURIComponent(decodeURIComponent(portrait(id).split('/').at(-1))), id);
+        assert.equal(new URL(portrait(id, true), 'https://test.invalid').searchParams.get('file'), id);
+    }
+});
+
+test('unsafe persona-set IDs are rejected before the host can trim and auto-lock another ID', async t => {
+    const { host, calls } = setup(t);
+    host.powerUserSettings.personas[' ' + second] = 'B';
+    await assert.rejects(activate(' ' + second), /avatarIdUnsafe/);
+    assert.deepEqual(calls, []);
+});
+
+test('a missing avatar receives an explanation and a normal cancelled deletion stays quiet', async t => {
+    const { state, on, host } = setup(t);
+    on('delete', () => 'false');
+    state.request = (path, options) => {
+        assert.equal(path, portrait(first));
+        assert.equal(options.method, 'HEAD');
+        return new Response(null, { status: 404 });
+    };
+    await assert.rejects(remove(first), /missingAvatar/);
+    assert.equal(host.powerUserSettings.personas[first], 'Alex');
+    state.request = () => new Response(null);
+    assert.equal(await remove(first), false);
+});
+
 test('new lorebooks refresh names and save an independent copy before announcing the link', async t => {
     const { host, state, requests, events } = setup(t);
     const book = normalizeBook(lore, 'Fallback');
-    let refreshes = 0;
+    let refreshes = 0, stored;
     host.updateWorldInfoList = async () => { refreshes++; };
     state.request = async (url, init) => {
         if (url === '/api/settings/get') {
@@ -445,12 +648,18 @@ test('new lorebooks refresh names and save an independent copy before announcing
             return Response.json({ world_names: state.books });
         }
         const { name, data } = JSON.parse(init.body);
+        if (url === '/api/worldinfo/get') {
+            assert.equal(name, stored.converted);
+            return Response.json(stored);
+        }
         assert.equal(url, '/api/worldinfo/edit');
         assert.equal(init.method, 'POST');
         assert.equal(init.mode, 'same-origin');
         assert.equal(init.redirect, 'error');
         assert.deepEqual(init.headers, host.getRequestHeaders());
-        assert.equal(name, book.name + ' (3)');
+        assert.ok(name.startsWith(book.name + ' · PM-'));
+        assert.match(name, /PM-[a-f0-9]{10}$/);
+        stored = data;
         assert.equal(data.converted, name);
         assert.deepEqual(data.entries, book.entries.map(e => ({ ...e, uid: e.id, characterFilter: [] })));
         assert.equal(book.entries.some(e => 'characterFilter' in e || 'uid' in e), false);
@@ -460,13 +669,13 @@ test('new lorebooks refresh names and save an independent copy before announcing
     };
     const savedName = await bindNewBook(book);
     assert.equal(book.name, lore.name);
-    assert.equal(savedName, book.name + ' (3)');
+    assert.equal(savedName, stored.converted);
     assert.equal(refreshes, 1);
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 3);
     assert.deepEqual(events, [['bookSaved', savedName, JSON.parse(requests[1].init.body).data]]);
     const linked = await readBook(savedName);
     assert.equal(linked.name, savedName);
-    assert.equal(linked.entries[0].content, native.entries[4].content);
+    assert.equal(linked.entries[0].content, stored.entries[0].content);
     await assert.rejects(readBook('Missing'), { message: 'missingBook' });
 });
 
@@ -483,6 +692,7 @@ test('native deletion can remove the correct original before reusing its UID', a
     });
     state.request = (url, init) => {
         if (url === '/api/settings/get') return Response.json({ world_names: [] });
+        if (url === '/api/worldinfo/get') return Response.json(stored);
         const { name, data } = JSON.parse(init.body);
         state.books.push(name);
         stored = data;
@@ -522,7 +732,8 @@ test('network, server, malformed or unconfirmed saves do not announce a successf
         state.request = (url, init) => url === '/api/settings/get' ? Response.json({world_names:[]}) : request(url,init);
         await assert.rejects(bindNewBook(book));
     }
-    assert.equal(requests.length, 2 * failures.length);
+    assert.equal(requests.filter(r => r.url === '/api/worldinfo/edit').length, failures.length);
+    assert.equal(requests.filter(r => r.url === '/api/worldinfo/get').length, failures.length - 1);
     assert.deepEqual(events, []);
 });
 
@@ -673,16 +884,18 @@ test('saving a filtered existing persona preserves its search, stars, tag inters
 
 test('a confirmed book write survives a failed refresh, retry only refreshes and binds once', async t => {
     const { host, state, events, on, requests } = setup(t);
-    const { Library } = await import('../dist/library.js');
+    const { Library, draft } = await import('../dist/library.js');
     const book = normalizeBook(lore, 'Fallback');
     const saved = [];
-    let refreshes = 0;
+    let refreshes = 0, stored;
     host.updateWorldInfoList = async () => {
         if (++refreshes > 1) state.books = [...saved];
     };
     state.request = async (url, init) => {
         if (url === '/api/settings/get') return Response.json({world_names:[...saved]});
+        if (url === '/api/worldinfo/get') return Response.json(stored);
         assert.equal(url, '/api/worldinfo/edit');
+        stored = JSON.parse(init.body).data;
         saved.push(JSON.parse(init.body).name);
         return Response.json({ ok:true });
     };
@@ -694,41 +907,185 @@ test('a confirmed book write survives a failed refresh, retry only refreshes and
     let pending;
     const app = {
         task(action){ pending = action() }, items:[item], dirty:true, abort:new AbortController(),
-        form:{ id:first, user:{ ...item.user }, world:item.world, photo:null, book, embed:true },
+        form:{ ...draft(item), book, embed:true, source: { book }, swap: true },
         updateEditor(){}, releasePhoto(){}, draw(){}, tr:s=>s, note(){},
     };
     Library.prototype.save.call(app,false);
     await assert.rejects(pending,{message:'bookRefresh'});
-    assert.equal(app.form.pendingWorld, book.name);
+    assert.equal(app.form.pendingWorld, saved[0]);
+    assert.equal(app.form.swapLocked, true);
     assert.equal(app.form.embed,false);
     assert.equal(app.dirty,true);
     assert.equal(events.length,0);
     Library.prototype.save.call(app,false);
     await pending;
-    assert.deepEqual(saved,[book.name]);
-    assert.deepEqual(requests.map(x=>x.url),['/api/settings/get','/api/worldinfo/edit']);
+    assert.equal(saved.length,1);
+    assert.deepEqual(requests.map(x=>x.url),['/api/settings/get','/api/worldinfo/edit','/api/worldinfo/get']);
     assert.equal(events.length,1);
-    assert.equal(app.form.world,book.name);
+    assert.equal(app.form.world,saved[0]);
     assert.equal(app.dirty,false);
 });
 
-test('an empty host book is distinguished from a missing file without probing ordinary books', async t => {
+test('simultaneous imports get independent names and sharing a local AI copy never reuses the persona book', async t => {
+    const { state } = setup(t);
+    const original = normalizeBook(lore, 'Garden');
+    const store = new Map();
+    const chosen = new Set();
+    let release;
+    const hold = new Promise(resolve => { release = resolve; });
+    state.request = async (url, options) => {
+        if (url === '/api/settings/get') return Response.json({ world_names: [] });
+        const { name, data } = JSON.parse(options.body);
+        if (url === '/api/worldinfo/get') return Response.json(store.get(name));
+        chosen.add(name);
+        store.set(name, data);
+        state.books.push(name);
+        return Response.json({ ok:true });
+    };
+    const left = bookTicket(original.name), right = bookTicket(original.name);
+    const ai = bookTicket(left.name, 'AI');
+    assert.match(ai.name, / · AI-[a-f0-9]{10}$/);
+    assert.ok(!ai.name.includes(' · PM-'));
+    assert.notEqual(ai.name, left.name);
+    const both = [left, right].map(async (ticket, i) => {
+        const edited = structuredClone(original);
+        edited.entries[0].content = 'different-' + i;
+        await hold;
+        return bindNewBook(edited, undefined, ticket);
+    });
+    release();
+    const names = await Promise.all(both);
+    assert.equal(chosen.size, 2);
+    assert.deepEqual(names.map(name => store.get(name).entries[0].content), ['different-0','different-1']);
+});
+
+test('a lost acknowledgement and a failed read-back can retry one book, but a replacement is never bound', async t => {
+    const { state, events } = setup(t);
+    const book = normalizeBook(lore, 'Fallback'), ticket = bookTicket(book.name);
+    let stored, fault = true, writes = 0;
+    state.request = (url, options) => {
+        if (url === '/api/settings/get') return Response.json({ world_names: state.books });
+        if (url === '/api/worldinfo/get') {
+            if (fault) throw new Error('temporarily unavailable');
+            return Response.json(stored);
+        }
+        const { name, data } = JSON.parse(options.body);
+        writes++;
+        state.books.push(name);
+        stored = data;
+        throw new Error('lost response');
+    };
+    await assert.rejects(bindNewBook(book, undefined, ticket), /bookUnconfirmed/);
+    fault = false;
+    assert.equal(await bindNewBook(book, undefined, ticket), ticket.name);
+    assert.equal(writes, 1);
+    assert.equal(events.length, 1);
+    stored.entries[0].content = 'another device';
+    await assert.rejects(confirmBook(ticket), /bookConflict/);
+    await assert.rejects(bindNewBook(book, undefined, ticket), /bookConflict/);
+    assert.equal(events.length, 1);
+    assert.equal(writes, 1);
+});
+
+test('a late native list failure keeps exactly one new persona, its notes and a retryable avatar ID', async t => {
+    const { host, on, state, info, calls } = setupInfo(t);
+    const { Library, draft } = await import('../dist/library.js');
+    const x = 'pending.png', f = draft();
+    f.user = { ...f.user, name: 'Keeper', body: 'body', notes: 'note', tags: ['tag'] };
+    state.request = () => new Response(null, { status: 404 });
+    on('create', args => {
+        host.powerUserSettings.personas[x] = args.name;
+        host.powerUserSettings.persona_descriptions[x] = { description: args.description, title: '', depth: 2, position: 0, role: 0 };
+        throw new Error('late');
+    });
+    let run;
+    const app = { form: f, items: list(), dirty: true, task(fn){ run = fn(); }, draw(){}, releasePhoto(){},
+        tr:k=>k, note(){}, abort:new AbortController() };
+    Library.prototype.save.call(app, false);
+    await assert.rejects(run, /defaultPending/);
+    assert.equal(f.id, x);
+    assert.equal(f.retryDefault, true);
+    assert.deepEqual(info()[x], { notes: 'note', tags: ['tag'] });
+    state.request = () => new Response(null);
+    Library.prototype.save.call(app, false);
+    await run;
+    assert.equal(app.dirty, false);
+    assert.equal(calls.filter(c=>c.name === 'create').length,1);
+});
+
+test('the native updated event puts notes and body in the same save before avatar-list I/O', async t => {
+    const { host, on, info } = setupInfo(t, { [first]: { notes: 'previous' } });
+    const initial = list()[0], receipt = {};
+    const listeners = new Set();
+    host.eventTypes.PERSONA_UPDATED = 'updated';
+    host.eventSource.on = (key, cb) => { assert.equal(key, 'updated'); listeners.add(cb); };
+    host.eventSource.removeListener = (_, cb) => listeners.delete(cb);
+    let seen;
+    on('update', async args => {
+        host.powerUserSettings.persona_descriptions[first].description = args.description;
+        for (const cb of listeners) await cb(first);
+        seen = structuredClone(info()[first]);
+        throw Error('list refresh interrupted');
+    });
+    const saved = await storePerson(first, { ...initial.user, body: 'new body', notes: 'new notes' }, initial.world, null, initial, receipt);
+    assert.equal(saved, first);
+    assert.equal(seen.notes, 'new notes');
+    assert.deepEqual(receipt, { id: first, lateFailure: true });
+    assert.equal(listeners.size, 0);
+});
+
+test('group auto-lock recovers a reverted opening only on the same unchanged group and explicit lock', async t => {
+    const { host, on, state } = setup(t);
+    host.groupId = 'g2';
+    host.powerUserSettings.persona_auto_lock = true;
+    let flushed = 0, changedGroup = false;
+    host.saveMetadata = async () => { flushed++; };
+    host.chatMetadata.persona = first;
+    on('set', (_, target) => {
+        state.active = host.chatMetadata.persona = target;
+        if (changedGroup) host.groupId = 'g1';
+        host.chatMetadata = { persona: first };
+    });
+    on('lock', ({type}, value) => {
+        assert.deepEqual([type,value], ['chat','on']);
+        host.chatMetadata.persona = second;
+    });
+    await activate(second);
+    assert.equal(host.chatMetadata.persona, second);
+    assert.equal(flushed,1);
+    changedGroup = true;
+    state.active = host.chatMetadata.persona = first;
+    await activate(second);
+    assert.equal(host.chatMetadata.persona, first);
+    assert.equal(flushed,1);
+});
+
+test('raw book reads skip native migration and stale cache, and distinguish empty from missing', async t => {
     const { host, state, requests } = setup(t);
     state.books = ['Library'];
+    host.loadWorldInfo = () => assert.fail('read-only operations must not migrate a book');
+    let data = native, names = ['Library'];
+    state.request = (url, init) => {
+        if (url === '/api/settings/get') return Response.json({ world_names: names });
+        assert.equal(url, '/api/worldinfo/get');
+        assert.equal(init.cache, 'no-store');
+        assert.deepEqual(JSON.parse(init.body), { name: 'Library' });
+        return Response.json(data);
+    };
     const normal = await readBook('Library');
     assert.ok(normal.entries.length);
-    assert.equal(requests.length, 0);
-    host.loadWorldInfo = async () => ({ entries: {} });
-    let names = ['Library'];
-    state.request = () => Response.json({ world_names: names });
+    assert.equal(requests.length, 1);
+    data = { entries: { 0: { uid: 0, key: ['flower'], content: 'second device' } } };
+    assert.equal((await readBook('Library')).entries[0].content, 'second device');
+    data = { entries: {} };
     assert.equal((await readBook('Library')).entries.length, 0);
     names = [];
     await assert.rejects(readBook('Library'), { message: 'missingBook' });
     state.request = () => new Response(null, { status: 503 });
     await assert.rejects(readBook('Library'), { message: 'missingBook' });
     delete host.getRequestHeaders;
-    assert.equal((await readBook('Library')).entries.length, 0);
-    assert.deepEqual(requests.map(r => r.url), Array(3).fill('/api/settings/get'));
+    await assert.rejects(readBook('Library'), { message: 'hostVersion' });
+    assert.equal(requests.filter(r => r.url === '/api/settings/get').length, 2);
 });
 
 test('the extra check for an empty book observes cancellation before returning the result', async t => {
@@ -736,12 +1093,13 @@ test('the extra check for an empty book observes cancellation before returning t
     state.books = ['Library'];
     host.loadWorldInfo = async () => ({ entries: {} });
     const control = new AbortController();
-    state.request = () => {
+    state.request = url => {
+        if (url === '/api/worldinfo/get') return Response.json({ entries: {} });
         control.abort();
         return Response.json({ world_names: ['Library'] });
     };
     await assert.rejects(readBook('Library', control.signal), { message: 'cancel' });
-    assert.equal(requests[0].init.signal, control.signal);
+    assert.equal(requests[1].init.signal, control.signal);
 });
 
 test('cancelled book reads skip late normalization and withdrawn bindings stop export', async t => {
@@ -749,11 +1107,11 @@ test('cancelled book reads skip late normalization and withdrawn bindings stop e
     state.books=['Library'];
     assert.equal(stillBound(first,'Library'),true);
     let touches=0, finish;
-    host.loadWorldInfo=()=>new Promise(resolve=>{finish=resolve});
+    state.request=()=>new Promise(resolve=>{finish=resolve});
     const control=new AbortController();
     const result=readBook('Library',control.signal);
     control.abort();
-    finish({entries:[{get content(){touches++;return 'unneeded'}}]});
+    finish({ok:true,json(){touches++;return {entries:[]}}});
     await assert.rejects(result,{message:'cancel'});
     assert.equal(touches,0);
     state.books=[];

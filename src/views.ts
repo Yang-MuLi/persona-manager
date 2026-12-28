@@ -1,6 +1,6 @@
 import { button, icon, make } from './dom.js';
 import { artwork, artUrl } from './art.js';
-import { api, hasSameName, portrait, remember, sameNameNumbers, setSort, worlds, type Item } from './host.js';
+import { api, favoriteIds, hasSameName, portrait, remember, sameNameNumbers, setSort, worlds, type Item } from './host.js';
 import { actions, bookButton, editorTools, stateIcons, tools } from './management.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
@@ -13,11 +13,12 @@ function field(name: string, control: HTMLElement, cls = '') {
     return wrap;
 }
 
-function choice(name: string, checked: boolean, onChange: (input: HTMLInputElement) => void) {
+function choice(name: string, checked: boolean, onChange: (input: HTMLInputElement) => void, disabled = false) {
     const wrap = make('label', 'pmx-option');
     const cb = make('input');
     cb.type = 'checkbox';
     cb.checked = checked;
+    cb.disabled = disabled;
     cb.onchange = () => onChange(cb);
     wrap.append(cb, make('span', '', name));
     return wrap;
@@ -117,9 +118,7 @@ export function drawToolbar(s: Library) {
     }, 'prev', 'pmx-back pmx-ghost', true);
     const add = button(s.tr('create'), () => s.select(), 'plus', 'pmx-new');
     const open = button(s.tr('import'), () => s.pick('image/png,.png', f => s.openCard(f)), 'upload', 'pmx-primary pmx-import');
-    const fromList = button(s.tr('fromLibrary'), () => {
-        void import('./directory.js').then(m => m.directory(s)).catch(() => s.note(s.tr('failed'), true));
-    }, 'mark', 'pmx-primary pmx-from', true);
+    const fromList = button(s.tr('fromLibrary'), () => void s.openDirectory(), 'mark', 'pmx-primary pmx-from', true);
     const imports = make('div', 'pmx-import-group');
     imports.append(open, fromList);
     const settings = button(s.tr('tools'), () => tools(s), 'tools', 'pmx-ghost pmx-settings-open', true);
@@ -184,10 +183,19 @@ function tile(s: Library, item: Item, context: ReturnType<typeof api>, number?: 
     select.title = [user.name, subtitle, user.tags && labels !== subtitle ? user.tags.join(' · ').slice(0, 160) : '',
         user.body.slice(0, 220)].filter(Boolean).join('\n');
     const pin = button('', () => {
-        if (s.favorite.has(id)) s.favorite.delete(id);
-        else s.favorite.add(id);
-        remember({ favorites: [...s.favorite] });
-        if (s.starred) s.updateList(true, 'favorite');
+        if (!s.fresh(item)) return;
+        // 原生覆盖人设可能已经清掉它的收藏。只把这次点击合入最新列表。
+        const latest = new Set(favoriteIds());
+        const stale = latest.size !== s.favorite.size || [...latest].some(key => !s.favorite.has(key));
+        const add = !s.favorite.has(id);
+        if (latest.has(id) !== add) {
+            if (add) latest.add(id);
+            else latest.delete(id);
+            remember({ favorites: [...latest] }, id);
+        }
+        s.favorite.clear();
+        for (const key of latest) s.favorite.add(key);
+        if (s.starred || stale) s.updateList(true, 'favorite');
         else updateStar();
     }, 'star', 'pmx-pin', true);
     function updateStar() {
@@ -234,9 +242,41 @@ function candidateFields(text: string) {
     };
 }
 
-export function gallerySearch(items: Item[]) {
-    type Batch = { rows: Item[]; weight: number; engine?: { search(text: string): Hit[] } };
+// 纯 ASCII 和常用汉字不需要重新组合。只为拼写发生变化的字段建立 NFC 搜索副本。
+const searchText = (value: string) => /[^\x00-\x7f\u3400-\u9fff]/.test(value) ? value.normalize('NFC') : value;
+function searchRow(item: Item, originals: WeakMap<Item, Item>) {
+    const { user } = item;
+    let copy: Item['user'] | undefined;
+    for (const key of ['name', 'title', 'body', 'notes'] as const) {
+        const raw = user[key];
+        if (!raw) continue;
+        const value = searchText(raw);
+        if (value !== raw) (copy ??= { ...user })[key] = value;
+    }
+    if (user.tags?.some(tag => tag !== searchText(tag))) {
+        (copy ??= { ...user }).tags = user.tags.map(searchText);
+    }
+    if (!copy) return item;
+    const row = { ...item, user: copy };
+    originals.set(row, item);
+    return row;
+}
+
+// 其它扩展可以换掉 Fuse 或原地改默认参数。逐项比较，连自定义取值函数也按引用核对。
+function fuseKey() {
+    const Fuse = globalThis.window?.SillyTavern?.libs?.Fuse;
+    return [Fuse, Fuse?.version, ...Object.entries(Fuse?.config ?? {}).flat()];
+}
+function sameFuse(key: unknown[]) {
+    const now = fuseKey();
+    return now.length === key.length && now.every((entry, i) => entry === key[i]);
+}
+
+export function gallerySearch(items: Item[], byName = false, snapshot?: Album) {
+    const key = fuseKey();
+    type Batch = { rows: Item[]; weight: number; ready?: boolean; engine?: { search(text: string): Hit[] } };
     const batches: Batch[] = [];
+    const originals = new WeakMap<Item, Item>();
     let start = 0, weight = 0;
     for (let i = 0; i < items.length; i++) {
         const { name, title, body, notes, tags } = items[i]!.user;
@@ -252,7 +292,9 @@ export function gallerySearch(items: Item[]) {
     if (start < items.length) batches.push({ rows: start ? items.slice(start) : items, weight });
     const run = async (text: string, active: () => boolean, simple = false): Promise<Item[] | undefined> => {
         if (!text) return items;
+        text = text.normalize('NFC');
         const Fuse = simple || text.length > 256 ? undefined : window.SillyTavern.libs?.Fuse;
+        const literalTerm = Fuse ? '' : text.toLocaleLowerCase();
         const getFn = Fuse?.version === '7.1.0' && !Fuse.config?.ignoreDiacritics ? candidateFields(text) : undefined;
         const filtered = getFn ? { ...searchOptions, getFn } : undefined;
         const hits: Hit[] = [];
@@ -260,6 +302,10 @@ export function gallerySearch(items: Item[]) {
         let started = performance.now();
         for (const batch of batches) {
             if (!active()) return;
+            if (!batch.ready) {
+                batch.rows = batch.rows.map(item => searchRow(item, originals));
+                batch.ready = true;
+            }
             if (Fuse) {
                 try {
                     const engine = filtered && batch.weight >= 8000 ? new Fuse(batch.rows, filtered)
@@ -270,7 +316,7 @@ export function gallerySearch(items: Item[]) {
                     return run(text, active, true);
                 }
             } else {
-                for (const item of batch.rows) if (literal(item, text)) plain.push(item);
+                for (const item of batch.rows) if (literal(item, literalTerm)) plain.push(originals.get(item) ?? item);
             }
             if (batch !== batches[batches.length - 1] && performance.now() - started >= 6) {
                 const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
@@ -279,11 +325,16 @@ export function gallerySearch(items: Item[]) {
                 started = performance.now();
             }
         }
-        // 与 Fuse 的默认排序一致，分数相同时保留卡册顺序。
-        return hits.length ? hits.sort((a, b) => a.score - b.score).map(hit => hit.item) : plain;
+        // 默认按相关性，分数相同保留卡册顺序。选定姓名排序时沿用已排好的输入顺序。
+        if (!hits.length) return plain;
+        if (!byName) hits.sort((a, b) => a.score - b.score);
+        const rows = hits.map(({ item }) => originals.get(item) ?? item);
+        // Fuse 7.1 单独给每张卡计分。只记住完整卡册最后一次普通搜索的结果引用，不保留索引。
+        if (snapshot?.rows === items && filtered && active() && sameFuse(key)) snapshot.last = { text, byName, rows, key };
+        return rows;
     };
     // 仅较重的连续键入需要等待。小卡册在同一事件循环内合并重复输入即可。
-    return { run, large: batches.length > 1 || items.length > 100, delay: batches.length > 3 ? 55 : 0 };
+    return { run, key, large: batches.length > 1 || items.length > 100, delay: batches.length > 3 ? 55 : 0 };
 }
 
 function literal({ user }: Item, text: string) {
@@ -319,7 +370,25 @@ function focusPager(direction: 'prev' | 'next', prev: HTMLButtonElement, next: H
     (target.disabled ? other : target).focus({ preventScroll: true });
 }
 
-export function drawList(s: Library, restore?: { top: number; count: number }, reveal?: string) {
+// 酒馆刷新后会给出新数组。仅复用上一次完整排序，筛选时仍读取最新的收藏和标签。
+type Album = {
+    order: Library['order']; rows: Item[];
+    last?: { text: string; byName: boolean; rows: Item[]; key: unknown[] };
+};
+const nameOrder = new WeakMap<Item[], Album>();
+function orderedRows(items: Item[], order: Library['order'], include?: (item: Item) => boolean) {
+    const cached = nameOrder.get(items);
+    if (cached?.order === order) return include ? cached.rows.filter(include) : cached.rows;
+    const rows = include ? items.filter(include) : items.slice();
+    const direction = order === 'asc' ? 1 : -1;
+    rows.sort((a, b) => direction * compareNames(a.user.name, b.user.name));
+    if (!include) nameOrder.set(items, { order, rows });
+    return rows;
+}
+
+// 切语言、翻页或更换筛选条件保留手选排序，清空搜索后再恢复按相关性查找。
+const nameSorted = new WeakSet<Library>();
+export function drawList(s: Library, restore?: { top: number; count: number; pending?: string }, reveal = restore?.pending) {
     const aside = make('aside', 'pmx-library');
     aside.setAttribute('aria-label', s.tr('library'));
     const row = make('div', 'pmx-filter');
@@ -387,6 +456,7 @@ export function drawList(s: Library, restore?: { top: number; count: number }, r
         const direction = s.order === 'asc' ? 'desc' : 'asc';
         try { setSort(direction); } catch { s.note(s.tr('missingNative'), true); }
         s.order = direction;
+        if (s.filter.trim()) nameSorted.add(s);
         s.page = 0;
         s.updateList(false, 'sort');
     }, 'sort', 'pmx-ghost', true);
@@ -399,11 +469,11 @@ export function drawList(s: Library, restore?: { top: number; count: number }, r
     const next = button(s.tr('nextPage'), () => { s.page++; paint(); focusPager('next', prev, next); }, 'next', 'pmx-ghost', true);
     nav.append(dir, size, make('span', 'pmx-fill'), prev, pageNum, next);
     const matchTags = filteredByTags ? tagMatches(s.tagFilter) : undefined;
-    const items = s.starred || matchTags
-        ? s.items.filter(item => (!s.starred || s.favorite.has(item.id)) && (!matchTags || matchTags(item)))
-        : s.items.slice();
-    const direction = s.order === 'asc' ? 1 : -1;
-    items.sort((a, b) => direction * compareNames(a.user.name, b.user.name));
+    const include = s.starred || matchTags
+        ? (item: Item) => (!s.starred || s.favorite.has(item.id)) && (!matchTags || matchTags(item))
+        : undefined;
+    const items = orderedRows(s.items, s.order, include);
+    const snapshot = nameOrder.get(s.items);
     const numbers = sameNameNumbers(s.items);
     let matching: ReturnType<typeof gallerySearch> | undefined;
     const visible = new Map<string, HTMLElement>();
@@ -527,19 +597,28 @@ export function drawList(s: Library, restore?: { top: number; count: number }, r
         const valid = () => token === revision && !s.abort.signal.aborted;
         clearTimeout(timer);
         const text = s.filter.toLocaleLowerCase().trim();
+        if (!text && nameSorted.delete(s)) matching = undefined;
         const finish = (rows: Item[]) => {
             results = rows;
             group.removeAttribute('aria-busy');
             group.inert = false;
             paint();
         };
+        const byName = nameSorted.has(s);
+        const previous = snapshot?.last;
+        if (previous && previous.text === text && previous.byName === byName && snapshot.order === s.order && sameFuse(previous.key)) {
+            finish(include ? previous.rows.filter(include) : previous.rows);
+            return;
+        }
+        if (snapshot) delete snapshot.last;
         if (!text || !items.length) { finish(items); return; }
         observer?.disconnect();
         observer = undefined;
         prev.disabled = next.disabled = true;
         group.inert = true;
         group.setAttribute('aria-busy', 'true');
-        const engine = matching ??= gallerySearch(items);
+        if (matching && !sameFuse(matching.key)) matching = undefined;
+        const engine = matching ??= gallerySearch(items, byName, snapshot);
         const begin = () => {
             if (!valid()) return;
             void engine.run(text, valid).then(rows => {
@@ -596,7 +675,16 @@ export function drawList(s: Library, restore?: { top: number; count: number }, r
         aside.append(preview);
     }
     aside.append(group, nav);
-    const place = () => restore ?? (group.inert ? undefined : { top: group.clientHeight ? group.scrollTop : lastTop, count: visible.size });
+    // 窄屏详情会隐藏卡册。换语言重绘时，尚未滚到的目标也要随滚动位置交给新列表。
+    const place = () => {
+        const pending = reveal ?? (revealCard || frame ? s.form.id : undefined);
+        if (group.inert && !pending) return restore;
+        return {
+            top: restore?.top ?? (group.clientHeight ? group.scrollTop : lastTop),
+            count: restore?.count ?? visible.size,
+            ...(pending && { pending }),
+        };
+    };
     return { root: aside, select, dispose, place, restoreScroll, favorite: fav, sort: dir };
 }
 
@@ -608,8 +696,10 @@ function sourceOptions(s: Library) {
     const badge = make('strong', 'pmx-badge', (card.fromManager ? s.tr('brand') : 'CC') + ' · ' + card.format);
     row.append(badge);
     const toggle = (key: 'swap' | 'withPersonality', cb: HTMLInputElement) => {
+        if (key === 'swap' && f.swapLocked) { cb.checked = f.swap; return; }
         const next = cb.checked;
         const apply = () => {
+            if (s.form !== f || (key === 'swap' && f.swapLocked)) return;
             try {
                 f.user.body = selectText(card, key === 'withPersonality' ? next : f.withPersonality, key === 'swap' ? next : f.swap);
             } catch {
@@ -628,8 +718,9 @@ function sourceOptions(s: Library) {
         } else apply();
     };
     if (card.personality) row.append(choice(s.tr('personality'), f.withPersonality, cb => toggle('withPersonality', cb)));
-    row.append(choice(s.tr('swap'), f.swap, cb => toggle('swap', cb)));
+    row.append(choice(s.tr('swap'), f.swap, cb => toggle('swap', cb), f.swapLocked));
     region.append(row, make('p', 'pmx-muted', s.tr('automatic')));
+    if (f.swapLocked) region.append(make('p', 'pmx-warning', s.tr('swapLocked')));
     if (card.personalitySkipped || (card.personality && !f.withPersonality && card.profile.body.trim() &&
         card.profile.body.length + card.personality.length + 2 > 256000)) {
         region.append(make('p', 'pmx-warning', s.tr('personalitySkipped')));
@@ -645,20 +736,22 @@ function cardInfo(s: Library) {
     const row = make('div', 'pmx-line pmx-info-row');
     const labels = button(s.tr('editTags'), () => chooseTags(s, false, drawTags), 'tag', 'pmx-edit-tags pmx-ghost');
     labels.setAttribute('aria-haspopup', 'dialog');
-    function drawTags() {
+    // 等待标签模块时切换语言会重建编辑器。应用时只更新仍在编辑这份草稿的按钮。
+    function drawTags(target = s.panel.querySelector<HTMLButtonElement>('.pmx-edit-tags')) {
+        if (!target || s.form !== f) return;
         const names = f.user.tags ?? [];
         const label = s.tr(names.length ? 'editTags' : 'addTags');
-        labels.setAttribute('aria-label', label);
-        labels.title = names.length ? label + ' · ' + names.join(' · ') : label;
-        labels.replaceChildren(icon('tag'));
-        if (!names.length) labels.append(make('span', '', label));
+        target.setAttribute('aria-label', label);
+        target.title = names.length ? label + ' · ' + names.join(' · ') : label;
+        target.replaceChildren(icon('tag'));
+        if (!names.length) target.append(make('span', '', label));
         else {
-            for (const name of names.slice(0, 2)) labels.append(make('span', 'pmx-tag-text', name));
-            if (names.length > 2) labels.append(make('small', '', '+' + (names.length - 2)));
+            for (const name of names.slice(0, 2)) target.append(make('span', 'pmx-tag-text', name));
+            if (names.length > 2) target.append(make('small', '', '+' + (names.length - 2)));
         }
-        labels.append(icon('plus'));
+        target.append(icon('plus'));
     }
-    drawTags();
+    drawTags(labels);
     // 注释只作文本笔记。默认折叠，打开时才创建编辑框，长内容不占用卡册的显示空间。
     const section = make('div', 'pmx-notes');
     section.id = 'pmx-creator-notes';
@@ -831,8 +924,8 @@ function bookField(s: Library) {
     const picker = button(s.tr('localBook'), () => s.pick('.json,application/json', file => s.openBook(file)), 'upload', 'pmx-json');
     row.append(field(s.tr('book'), select, 'pmx-fill'));
     const original = f.id && f.id === s.active ? s.items.find(item => item.id === f.id)?.world : '';
-    if (original) {
-        const open = bookButton(s);
+    if (original && f.id) {
+        const open = bookButton(s, f.id, original);
         const updateOpen = () => { open.hidden = f.embed || original !== select.value; };
         updateOpen();
         wrap.addEventListener('change', updateOpen);
@@ -871,7 +964,9 @@ function advanced(s: Library) {
     const row = make('div', 'pmx-line');
     const pos = make('select');
     for (const n of [0, 2, 3, 4, 9]) pos.append(new Option(s.tr(('p' + n) as Label), String(n)));
-    if (person.position === 1) pos.append(new Option(s.tr('p1'), '1'));
+    if (person.position === 1 || s.form.base.user.position === 1 || s.form.source?.profile.position === 1) {
+        pos.append(new Option(s.tr('p1'), '1'));
+    }
     pos.value = String(person.position);
     const depth = make('input');
     depth.type = 'number';
@@ -880,16 +975,34 @@ function advanced(s: Library) {
     depth.value = String(person.depth);
     const role = make('select');
     for (const [i, key] of (['system', 'user', 'assistant'] as const).entries()) role.append(new Option(s.tr(key), String(i)));
+    const validRole = () => [0, 1, 2].includes(person.role);
+    if (!validRole()) {
+        const raw = new Option(String(person.role), String(person.role));
+        raw.disabled = true;
+        role.append(raw);
+    }
     role.value = String(person.role);
+    const warning = make('p', 'pmx-warning', s.tr('invalidPlacement'));
+    const validate = () => {
+        const validDepth = Number.isInteger(person.depth) && person.depth >= 0 && person.depth <= 9999;
+        depth.setAttribute('aria-invalid', String(!validDepth));
+        role.setAttribute('aria-invalid', String(!validRole()));
+        warning.hidden = validDepth && validRole();
+    };
+    validate();
     const box = make('div', 'pmx-line pmx-depth');
     box.append(field(s.tr('depth'), depth), field(s.tr('role'), role));
     box.hidden = person.position !== 4;
     pos.onchange = () => { person.position = Number(pos.value); box.hidden = person.position !== 4; s.change(); };
-    role.onchange = () => { person.role = Number(role.value); s.change(); };
-    depth.oninput = () => { person.depth = Math.min(9999, Math.max(0, Math.floor(Number(depth.value)))); s.change(); };
+    role.onchange = () => { person.role = Number(role.value); validate(); s.change(); };
+    depth.oninput = () => {
+        person.depth = Math.min(9999, Math.max(0, Math.floor(Number(depth.value))));
+        validate();
+        s.change();
+    };
     depth.onchange = () => { depth.value = String(person.depth); };
     row.append(field(s.tr('pos'), pos, 'pmx-fill'), box);
-    wrap.append(make('summary', '', s.tr('advanced')), row);
+    wrap.append(make('summary', '', s.tr('advanced')), row, warning);
     return wrap;
 }
 

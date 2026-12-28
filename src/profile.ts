@@ -44,8 +44,9 @@ export const emptyProfile = (): Profile => ({
     name: '', title: '', body: '', position: 0, depth: 2, role: 0,
 });
 
-const record = (x: unknown): Record<string, unknown> =>
-    x && typeof x === 'object' && !Array.isArray(x) ? x as Record<string, unknown> : {};
+const isRecord = (x: unknown): x is Record<string, unknown> =>
+    x !== null && typeof x === 'object' && !Array.isArray(x);
+const record = (x: unknown) => isRecord(x) ? x : {};
 const str = (x: unknown): string => typeof x === 'string' ? x : '';
 const valid = (x: unknown, options: number[], fallback: number): number =>
     typeof x === 'number' && options.includes(x) ? x : fallback;
@@ -75,10 +76,12 @@ export function cardExtras(notes: unknown, tags: unknown): Extras {
         if (typeof value !== 'string') { result.limited = true; return; }
         const text = value.trim();
         // 检查原字符串，避免 trim 把两端的控制符也悄悄吃掉。长度给尚未组合的重音留足空间。
-        if (text.length > 4 * tagLimit || invalidTag.test(value)) { result.limited = true; return; }
-        if (!text) return;
-        if (!visibleTag.test(text)) { result.limited = true; return; }
+        if (text.length > 4 * tagLimit) { result.limited = true; return; }
+        // 纯可打印 ASCII 和常见汉字没有控制符。trim 去掉的字符仍要按原文检查。
         const basic = basicTag.test(text);
+        if ((!basic || text !== value) && invalidTag.test(value)) { result.limited = true; return; }
+        if (!text) return;
+        if (!basic && !visibleTag.test(text)) { result.limited = true; return; }
         const name = basic ? text : text.normalize('NFC');
         if (name.length > tagLimit && (basic || characterCount(name) > tagLimit)) { result.limited = true; return; }
         const key = basic ? name.toUpperCase() : foldedTag(name);
@@ -112,10 +115,11 @@ export function placement(position: unknown, depth: unknown, role: unknown) {
 }
 
 // 酒馆允许宏名两侧有空白。只对调姓名宏，保留原排版，不执行宏。
-export const turn = (s: string): string => s.replace(/\{\{(\s*)(char|user)(\s*)\}\}/gi,
+export const turn = (s: string): string => !s.includes('{{') ? s : s.replace(/\{\{(\s*)(char|user)(\s*)\}\}/gi,
     (_, left: string, role: string, right: string) => '{{' + left + (role.toLowerCase() === 'char' ? 'user' : 'char') + right + '}}');
+// 酒馆也解析旧式参与者标记。提示用户检查，仍只对调上面的双大括号姓名宏。
 export const hasOtherMacros = (s: string): boolean =>
-    /\{\{(?!\s*(?:char|user)\s*\}\})/i.test(s);
+    /\{\{(?!\s*(?:char|user)\s*\}\})|<(?:user|bot|char|group|charifnotgroup)>/i.test(s);
 
 // 只从角色卡白名单字段取值，不能把 data 或 extensions 整体合并进用户设置。
 // 私人备份的取景信息只含原图尺寸、选框坐标和边长。外部卡不能提供文件地址、原件标识或裁剪脚本。
@@ -131,10 +135,15 @@ function frameOf(value: unknown): BackupFrame | undefined {
 
 export function extract(input: unknown): Extract {
     const envelope = record(input);
+    const declared = envelope.spec === 'chara_card_v2' || envelope.spec === 'chara_card_v3';
+    // 已声明版本的卡不能在 data 损坏时作为 V1 重新读出整份旧镜像。
+    if (declared && !isRecord(envelope.data)) throw new Error('badText');
     const data = record(envelope.data);
-    const nested = Object.hasOwn(data, 'name');
+    // 有些兼容卡仅把姓名留在顶层。其余旧镜像可能含有已经撤回的正文或分享信息。
+    const hasName = Object.hasOwn(data, 'name');
+    const nested = declared || hasName || Object.hasOwn(data, 'description');
     const source = nested ? data : envelope;
-    const name = str(source.name).trim();
+    const name = str(hasName ? data.name : envelope.name).trim();
     if (!name) throw new Error('noName');
     const format = !nested ? 'V1' : envelope.spec === 'chara_card_v3' ? 'V3' : 'V2';
     const meta = record(record(source.extensions).personaManager);
@@ -143,10 +152,12 @@ export function extract(input: unknown): Extract {
     const body = str(source.description);
     const personality = str(source.personality);
     const title = ours ? str(meta.caption) : '';
-    // 明确留空的新版字段优先，不能从旧版镜像里捡回已删除的注释或标签。
-    const legacyNotes = envelope.creatorcomment ?? envelope.creator_notes;
+    // 只有内层身份明确且外层没有姓名冲突时，才兼容留在旧字段里的注释和标签。
+    const conflict = Object.hasOwn(envelope, 'name') && str(envelope.name).trim() !== name;
+    const legacy = nested && (!hasName || conflict) ? {} : envelope;
+    const legacyNotes = legacy.creatorcomment ?? legacy.creator_notes;
     const notes = nested ? source.creator_notes ?? source.creatorcomment ?? legacyNotes : legacyNotes;
-    const { limited, ...extras } = cardExtras(notes, source.tags ?? envelope.tags);
+    const { limited, ...extras } = cardExtras(notes, source.tags ?? legacy.tags);
     if (name.length > 160) throw new Error('longName');
     if (title.length > 300 || body.length > 256000) {
         throw new Error('tooMuchText');
@@ -204,6 +215,13 @@ export function forCharacter(person: Profile, book?: Book, frame?: BackupFrame) 
     };
 }
 
+const reservedName = /^(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)\d) *(?:\.|$)/i;
+// 酒馆还会把角色姓名当作文件名清理。保留原名给本地 PNG，只在交给角色列表前提示。
+export function mayRenameCharacter(name: string) {
+    return /[<>:"/\\|?*\x00-\x1f\x80-\x9f]|[. ]$/.test(name) || reservedName.test(name) ||
+        (name.length > 63 && new TextEncoder().encode(name).length > 255);
+}
+
 export function fileLabel(name: string): string {
     const clean = name.normalize('NFC').replace(/[\x00-\x1F\x7f-\x9f<>:"/\\|?*\u202a-\u202e\u2066-\u2069]/g, '-')
         .replace(/[\ud800-\udfff]/gu, '').replace(/^[.\s]+/u, '');
@@ -217,5 +235,5 @@ export function fileLabel(name: string): string {
     }
     // 点号间的全角空格、不换行空格也要一起去掉，避免给 ZIP 留下纯空白文件名。
     const s = stem.replace(/[.\s]+$/u, '') || 'Persona Manager';
-    return (/^(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)\d) *(?:\.|$)/i.test(s.normalize('NFKC')) ? '_' : '') + s + '.png';
+    return (reservedName.test(s.normalize('NFKC')) ? '_' : '') + s + '.png';
 }

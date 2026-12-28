@@ -257,8 +257,8 @@ test('a native action rechecks its target after the user responds to a dirty dra
     assert.equal(called, true);
 });
 
-test('quick entry waits for the loader, handles late activation and cancels a pending mount', async t => {
-    const listeners = new Set(), buttons = new Set();
+test('only the drawer gets a button at startup, after a late activation or a remount', async t => {
+    const listeners = new Set(), buttons = new Set(), chatButtons = [];
     let ready = false;
     const ctx = {
         eventTypes: { APP_READY: 'ready' }, getCurrentLocale: () => 'en',
@@ -273,8 +273,10 @@ test('quick entry waits for the loader, handles late activation and cancels a pe
         classList: { add() {} }, setAttribute() {}, append() {}, remove() { buttons.delete(this); },
     });
     globalThis.document = {
-        getElementById: id => id === 'leftSendForm' ? { append: button => buttons.add(button) } : null,
-        createElement: create, createElementNS: create, querySelector: () => null,
+        getElementById: id => id === 'leftSendForm' ? { append: button => chatButtons.push(button) } : null,
+        createElement: create, createElementNS: create,
+        querySelector: selector => selector === '#persona-management-button h3'
+            ? { parentElement: { append: button => buttons.add(button) } } : null,
     };
     t.mock.method(Translations, 'open', async () => ({ text: key => key }));
     t.after(() => {
@@ -312,6 +314,7 @@ test('quick entry waits for the loader, handles late activation and cancels a pe
     mount();
     await flush();
     assert.equal(buttons.size, 1);
+    assert.deepEqual(chatButtons, []);
 });
 
 test('malformed favorites do not prevent opening the gallery or trigger settings writes', t => {
@@ -361,7 +364,7 @@ test('a malformed native record is reported instead of exporting a shortened or 
     const item = { id: 'broken.png', user: { name: 'N' }, invalid: true };
     const errors = [];
     Library.prototype.export.call({
-        form: item, items: [item], dirty: false, tr: k => k, note: (k, bad) => errors.push([k,bad]), popup: assert.fail,
+        form: draft(item), items: [item], dirty: false, tr: k => k, note: (k, bad) => errors.push([k,bad]), popup: assert.fail,
     });
     assert.deepEqual(errors, [['invalidProfile', true]]);
     const { blob, count, issues } = await buildBackup(new AbortController().signal, () => {});

@@ -6,7 +6,7 @@ import { resolveObjectURL } from 'node:buffer';
 import { chunk, exact, png, tag } from './fixtures.mjs';
 import { native, v2 } from './demo.mjs';
 import { buildBackup, downloadBackup } from '../dist/backup.js';
-import { inspectPng } from '../dist/png.js';
+import { inputLimit, inspectPng } from '../dist/png.js';
 import { emptyProfile, extract, forCharacter, selectText } from '../dist/profile.js';
 import '../dist/worker.js';
 
@@ -16,6 +16,14 @@ const cover = full.replace('.png', '-cover.png');
 const avatar = name => '/User%20Avatars/' + name;
 const picture = png([tag('ccv3', v2)]);
 const frame = { width: 4, height: 4, crop: art.crop };
+
+function solidPng(width, height, level = 6) {
+    const base = png(), header = Buffer.from(base.subarray(16, 29));
+    header.writeUInt32BE(width);
+    header.writeUInt32BE(height, 4);
+    const pixels = deflateSync(Buffer.alloc((width * 3 + 1) * height), { level });
+    return Buffer.concat([base.subarray(0, 8), chunk('IHDR', header), chunk('IDAT', pixels), base.subarray(-12)]);
+}
 
 function replace(t, key, value) {
     const original = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -30,6 +38,7 @@ function setup(t, personas = { 'a.png': '海盐', 'b.png': '海盐', 'c.png': 'O
     const controller = new AbortController(), events = new EventEmitter();
     const state = {
         started: 0, ended: 0, jobs: 0, calls: [], reads: [], progress: [],
+        headers: new Map(), heads: [], checks: [],
         photos: new Map([[full, picture], [avatar('c.png'), png()]]),
     };
     const shared = { lorebook: '图书室', description: '{{user}} 认识 {{char}}', title: '一', depth: 99, role: 1, position: 4 };
@@ -41,17 +50,32 @@ function setup(t, personas = { 'a.png': '海盐', 'b.png': '海盐', 'c.png': 'O
         extensionSettings: { personaManager: { illustrations: refs, favorites: ['c.png'], perPage: 1 } },
         eventTypes: { WORLDINFO_UPDATED: 'changed' }, eventSource: events,
         getWorldInfoNames: () => ['图书室'],
+        getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
         loadWorldInfo: async name => { state.reads.push(name); return native; },
     };
     replace(t, 'window', { SillyTavern: { getContext: () => host } });
     replace(t, 'fetch', async (url, options) => {
-        state.calls.push(url);
         assert.equal(options.mode, 'same-origin');
         assert.equal(options.redirect, 'error');
+        assert.equal(options.cache, 'no-store');
+        if (url === '/api/worldinfo/get') {
+            assert.equal(options.method, 'POST');
+            assert.deepEqual(options.headers, host.getRequestHeaders());
+            assert.ok(options.signal instanceof AbortSignal);
+            const { name } = JSON.parse(options.body);
+            assert.deepEqual(JSON.parse(options.body), { name });
+            return Response.json(await host.loadWorldInfo(name));
+        }
+        if (options.method === 'HEAD') {
+            state.heads.push(url);
+            if (state.head) return state.head(url, options.signal);
+            return new Response(null, { headers: state.headers.get(url), status: state.photos.has(url) ? 200 : 404 });
+        }
+        state.calls.push(url);
         assert.equal(options.method, undefined);
         const bytes = state.photos.get(url);
         if (!bytes) return new Response(null, { status: 404 });
-        return new Response(bytes, { headers: { 'Content-Length': String(bytes.length), 'Content-Type': 'image/png' } });
+        return new Response(bytes, { headers: { 'Content-Length': String(bytes.length), 'Content-Type': 'image/png', ...state.headers.get(url) } });
     });
     // Dispatch to the actual worker module, including when the packaging tests use its minified build.
     let active;
@@ -73,7 +97,7 @@ function setup(t, personas = { 'a.png': '海盐', 'b.png': '海盐', 'c.png': 'O
         assert.deepEqual(events.eventNames(), []);
         assert.equal(state.started, state.ended);
     });
-    const run = () => buildBackup(controller.signal, (...args) => state.progress.push(args));
+    const run = () => buildBackup(controller.signal, (...args) => state.progress.push(args), (...args) => state.checks.push(args));
     return { host, state, refs, events, run, controller };
 }
 
@@ -94,6 +118,44 @@ async function read(blob) {
     assert.equal(zip.readUInt16LE(zip.length - 12), entries.length);
     return entries;
 }
+
+test('one card overlaps its two reads and waits for the book before encoding', async t => {
+    const { host, state, run } = setup(t);
+    const gate = Promise.withResolvers();
+    const load = host.loadWorldInfo;
+    host.loadWorldInfo = async name => { await gate.promise; return load(name); };
+    const backup = run();
+    await new Promise(resolve => setImmediate(resolve));
+    const inFlight = { calls: [...state.calls], started: state.started, progress: state.progress.length };
+    gate.resolve();
+    const { blob, count } = await backup;
+    assert.deepEqual(inFlight, { calls: [full], started: 0, progress: 1 });
+    assert.equal(count, 3);
+    assert.deepEqual(state.reads, ['图书室']);
+    assert.deepEqual((await read(blob)).map(({ card }) => card.book?.name), ['图书室', '图书室', undefined]);
+});
+
+test('a missing image cancels its pending book read before advancing to the next card', async t => {
+    const { run, state } = setup(t, { 'a.png': '甲', 'c.png': '乙' });
+    state.photos.delete(full);
+    const normal = fetch;
+    let reading;
+    replace(t, 'fetch', (url, options) => {
+        if (url === '/api/worldinfo/get') {
+            reading = options.signal;
+            return new Promise((_, reject) => {
+                reading.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+                setImmediate(() => { if (!reading.aborted) reject(new Error('still running')); });
+            });
+        }
+        if (url === avatar('c.png')) assert.ok(reading.aborted);
+        return normal(url, options);
+    });
+    const { count, issues } = await run();
+    assert.equal(count, 1);
+    assert.deepEqual(issues.map(x => x.code), ['backupSkipped']);
+    assert.equal(reading.aborted, true);
+});
 
 test('backup includes every saved persona, reuses reads, and keeps same-name cards independent', async t => {
     const { run, state, host } = setup(t);
@@ -260,6 +322,69 @@ test('an oversized embedded book can be omitted without sacrificing the original
     assert.deepEqual(entry.card.backupFrame, frame);
 });
 
+test('one more CJK character past the combined 32 MiB limit omits only the book, retaining avatar checks and metadata', async t => {
+    const { host, state, refs, run } = setup(t, { 'a.png': '叶青' });
+    delete refs['a.png'];
+    const extras = { notes: '应保留的注释', tags: ['春日'] };
+    host.extensionSettings.personaManager.cardInfo = { 'a.png': extras };
+    let content = '花';
+    host.loadWorldInfo = async () => ({ entries: [{ uid: 0, key: ['花园'], content }] });
+    const url = avatar('a.png'), small = png();
+    state.photos.set(url, small);
+    const [base] = await read((await run()).blob);
+    assert.equal(base.card.book.entries[0].content, content);
+    const image = solidPng(3340, 3340, 0);
+    state.photos.set(url, image);
+    state.headers.set(url, { ETag: '"avatar"' });
+    const space = inputLimit - image.length - (base.bytes.length - small.length);
+    assert.ok(space > 0);
+    // Each UTF-8 花 adds three bytes of JSON, exactly four bytes in the Base64 packet.
+    content += '花'.repeat(Math.floor(space / 4));
+    const fit = await run();
+    assert.deepEqual(fit.issues, []);
+    const length = Buffer.from(await fit.blob.slice(18, 22).arrayBuffer()).readUInt32LE();
+    assert.ok(length <= inputLimit && length + 4 > inputLimit);
+    content += '花';
+    const partial = await run();
+    assert.equal(partial.count, 1);
+    assert.deepEqual(partial.issues.map(i => i.code), ['backupNoBook']);
+    const [entry] = await read(partial.blob);
+    assert.equal(entry.card.book, undefined);
+    assert.deepEqual(entry.card.profile, base.card.profile);
+    assert.equal(entry.card.profile.notes, extras.notes);
+    assert.deepEqual(entry.card.profile.tags, extras.tags);
+    assert.ok(entry.bytes.subarray(0, image.length - 12).equals(image.subarray(0, -12)));
+    assert.deepEqual(state.heads, [url, url]);
+    assert.deepEqual(state.calls, [url, url, url]);
+});
+
+for (const available of [true, false]) test('a PNG encoding exception backs up the ' + (available ? 'cover' : 'avatar') + ' and proceeds to the next card', async t => {
+    const { refs, state, run } = setup(t, { 'a.png': '甲', 'c.png': '乙' });
+    const jpg = full.replace('.png', '.jpg');
+    refs['a.png'] = { ...art, format: 'jpg', scaled: true, width: 1536, height: 768, crop: { x: 192, y: 96, size: 240 } };
+    state.photos.set(jpg, Uint8Array.of(255, 216, 255, 192, 0, 8, 8, 3, 0, 6, 0, 1));
+    if (available) state.photos.set(cover, solidPng(1024, 512));
+    state.photos.set(avatar('a.png'), solidPng(240, 360));
+    state.headers.set(avatar('a.png'), { ETag: '"fallback"' });
+    let closed = 0, encoded = 0;
+    replace(t, 'createImageBitmap', async () => ({ width: 1536, height: 768, close() { closed++; } }));
+    replace(t, 'OffscreenCanvas', class {
+        getContext() { return { drawImage() {} }; }
+        async convertToBlob() { encoded++; throw new DOMException('PNG encoding failed', 'EncodingError'); }
+    });
+    const { blob, issues, count } = await run();
+    assert.equal(count, 2);
+    assert.deepEqual([closed, encoded], [1, 1]);
+    assert.deepEqual(state.calls, [jpg, cover, ...(available ? [] : [avatar('a.png')]), avatar('c.png')]);
+    assert.deepEqual(state.heads, available ? [] : [avatar('a.png')]);
+    assert.deepEqual(issues.map(i => i.code), [available ? 'backupReduced' : 'backupNoArt']);
+    const [first, second] = await read(blob);
+    assert.deepEqual(first.card.backupFrame, available ? { width: 1024, height: 512, crop: { x: 128, y: 64, size: 160 } } : undefined);
+    assert.deepEqual([first.card.profile.name, second.card.profile.name], ['甲', '乙']);
+    assert.ok(first.card.book);
+    assert.deepEqual([first.bytes.readUInt32BE(16), first.bytes.readUInt32BE(20)], available ? [1024, 512] : [240, 360]);
+});
+
 test('a completely unreadable collection cannot yield an empty ZIP', async t => {
     const { run } = setup(t, { 'gone.png': 'Gone' });
     const { count, issues, blob } = await run();
@@ -355,6 +480,131 @@ test('native avatar updates and ID reuse invalidate the backup, unrelated events
     };
     assert.equal((await run()).count, 1);
 });
+test('a silent same-path overwrite after the GET stops the ZIP, a fresh retry uses the new avatar', async t => {
+    const { run, state } = setup(t, { 'c.png': 'User', 'a.png': 'Illustration' });
+    const url = avatar('c.png');
+    state.headers.set(url, { ETag: 'W/"first"' });
+    state.headers.set(full, { ETag: '"art"' });
+    state.intercept = () => {
+        if (state.jobs !== 2) return;
+        state.photos.set(url, png([], 4, () => [255, 255, 255]));
+        state.headers.set(url, { ETag: 'W/"second"' });
+    };
+    await assert.rejects(run(), { message: 'backupChanged' });
+    assert.deepEqual(state.calls, [url, full]);
+    assert.deepEqual(state.heads, [url]);
+    const { blob, issues } = await run();
+    assert.deepEqual(issues, []);
+    assert.equal((await read(blob)).length, 2);
+    assert.deepEqual(state.heads, [url, url]);
+    assert.deepEqual(state.calls, [url, full, url, full]);
+});
+test('only successfully archived avatar fallbacks with a version need a HEAD, using the encoded URL', async t => {
+    const id = '猫 #1.png', url = avatar(encodeURIComponent(id));
+    const { run, state, refs } = setup(t, { 'a.png': 'A', 'b.png': 'B', 'c.png': 'No validator', [id]: 'D', 'bad.png': 'Bad' });
+    refs[id] = { ...art, key: 'cd'.repeat(16) };
+    state.photos.set(url, png());
+    state.photos.set(avatar('bad.png'), Buffer.from('broken'));
+    for (const path of [full, url, avatar('bad.png')]) state.headers.set(path, { ETag: '"one"' });
+    const { issues, count } = await run();
+    assert.equal(count, 4);
+    assert.deepEqual(issues.map(x => x.code), ['backupNoArt', 'backupSkipped']);
+    assert.deepEqual(state.heads, [url]);
+    assert.deepEqual(state.checks, [[0, 1], [1, 1]]);
+    assert.equal(state.calls.filter(x => x === url).length, 1);
+});
+test('a changed modification time or a different length in the same second catches an overwrite without ETags', async t => {
+    const { run, state } = setup(t, { 'c.png': 'User' });
+    const before = 'Mon, 28 Dec 2026 01:00:00 GMT';
+    state.headers.set(avatar('c.png'), { 'Last-Modified': before });
+    state.head = () => new Response(null, { headers: { 'Last-Modified': 'Mon, 28 Dec 2026 01:00:01 GMT' } });
+    await assert.rejects(run(), { message: 'backupChanged' });
+    state.head = () => new Response(null, { headers: { 'Last-Modified': before, 'Content-Length': '12345' } });
+    await assert.rejects(run(), { message: 'backupChanged' });
+    state.head = () => new Response(null, { headers: { 'Last-Modified': before, 'Content-Length': '12345', 'Content-Encoding': 'gzip' } });
+    assert.equal((await run()).count, 1);
+});
+test('verification distinguishes removed avatars, unsupported HEAD and interrupted connections', async t => {
+    const { run, state } = setup(t, { 'c.png': 'User' });
+    assert.equal((await run()).count, 1);
+    assert.deepEqual([state.heads, state.checks], [[], []]);
+    state.headers.set(avatar('c.png'), { ETag: '"one"' });
+    for (const status of [404, 410, 412]) {
+        state.head = () => new Response(null, { status });
+        await assert.rejects(run(), { message: 'backupChanged' });
+    }
+    for (const status of [405, 501, 200]) {
+        state.head = () => new Response(null, { status });
+        assert.equal((await run()).count, 1);
+    }
+    state.head = () => new Response(null, { status: 503 });
+    await assert.rejects(run(), { message: 'backupCheckFailed' });
+    state.head = () => { throw new TypeError('offline'); };
+    await assert.rejects(run(), { message: 'backupCheckFailed' });
+});
+test('the final profile and event checks still run after awaiting avatar headers', async t => {
+    const { run, state, host, events } = setup(t);
+    state.headers.set(avatar('c.png'), { ETag: '"one"' });
+    const stable = () => new Response(null, { headers: { ETag: '"one"' } });
+    state.head = () => { events.emit('changed', '图书室'); return stable(); };
+    await assert.rejects(run(), { message: 'backupChanged' });
+    state.head = () => { host.powerUserSettings.personas['a.png'] = 'New'; return stable(); };
+    await assert.rejects(run(), { message: 'backupChanged' });
+});
+function manyAvatars(t) {
+    const names = Object.fromEntries(Array.from({ length: 13 }, (_, i) => [i + '.png', 'P' + i]));
+    const lab = setup(t, names);
+    for (const id of Object.keys(names)) {
+        lab.state.photos.set(avatar(id), png());
+        lab.state.headers.set(avatar(id), { ETag: '"same"' });
+    }
+    return lab;
+}
+test('a server that does not support HEAD receives at most the first four probes per backup', async t => {
+    const { run, state } = manyAvatars(t);
+    state.head = () => new Response(null, { status: 405 });
+    assert.equal((await run()).count, 13);
+    assert.equal(state.heads.length, 4);
+    assert.equal(state.calls.length, 13);
+    // A transient proxy setting must not disable checks across subsequent backups.
+    delete state.head;
+    assert.equal((await run()).count, 13);
+    assert.equal(state.heads.length, 17);
+});
+test('avatar checks have bounded concurrency and release the image worker before the network pass', async t => {
+    const { run, state } = manyAvatars(t);
+    let busy = 0, peak = 0;
+    state.head = async () => {
+        assert.equal(state.ended, state.started);
+        peak = Math.max(peak, ++busy);
+        await new Promise(resolve => setImmediate(resolve));
+        busy--;
+        return new Response(null, { headers: { ETag: '"same"' } });
+    };
+    assert.equal((await run()).count, 13);
+    assert.ok(peak > 1 && peak <= 4);
+    assert.equal(state.heads.length, 13);
+    assert.deepEqual(new Set(state.heads), new Set(state.calls));
+    assert.deepEqual(state.checks, Array.from({ length: 14 }, (_, i) => [i, 13]));
+});
+for (const cancel of [true, false]) {
+    test('in-flight HEADs stop and queued checks stay idle on ' + (cancel ? 'cancel' : 'mismatch'), { timeout: 3000 }, async t => {
+        const { run, state, controller } = manyAvatars(t);
+        const pending = [];
+        state.head = (url, signal) => {
+            pending.push(signal);
+            if (pending.length === 1) {
+                if (cancel) queueMicrotask(() => controller.abort());
+                else return new Response(null, { headers: { ETag: '"different"' } });
+            }
+            return new Promise(() => {});
+        };
+        await assert.rejects(run(), { message: cancel ? 'cancel' : 'backupChanged' });
+        assert.ok(pending.length > 0 && pending.length <= 4);
+        assert.ok(pending.every(signal => signal.aborted));
+        assert.deepEqual(state.checks, [[0, 13]]);
+    });
+}
 test('checking backup inputs enumerates the collection once and only reparses each note once', async t => {
     let scans = 0, reads = 0;
     const names = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [i + '.png', '同名']));

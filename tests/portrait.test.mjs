@@ -4,8 +4,9 @@ import { crc32, deflateSync } from 'node:zlib';
 import { chunk, png, tag } from './fixtures.mjs';
 import { v2 } from './demo.mjs';
 import { emptyProfile, forCharacter } from '../dist/profile.js';
-import { inputLimit, inspectPng } from '../dist/png.js';
+import { inputLimit, inspectFile, inspectPng } from '../dist/png.js';
 import { work } from '../dist/jobs.js';
+import { chooseCrop } from '../dist/crop.js';
 import '../dist/worker.js';
 
 const person = { ...emptyProfile(), name: 'Local' };
@@ -125,6 +126,53 @@ test('invalid rectangles are rejected instead of padding or clipping the avatar'
         assert.deepEqual(await send({ kind: 'crop', image: plain, crop }), { error: 'dimensions' });
     }
     assert.equal(paints.length, 0);
+});
+
+test('a restored cover can retain a 1–31 px frame at the bottom-right edge through Apply, resize and Cancel', async t => {
+    const nodes = [];
+    class Element extends EventTarget {
+        constructor(tag) {
+            super();
+            this.tag = tag;
+            this.dataset = {};
+            this.style = { setProperty() {} };
+            nodes.push(this);
+        }
+        append() {}
+        focus() {}
+        setAttribute() {}
+        showModal() { this.open = true; }
+        close(value = '') {
+            this.returnValue = value;
+            this.open = false;
+            this.dispatchEvent(new Event('close'));
+        }
+    }
+    replace(t, 'document', { createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag) });
+    const app = { abort: new AbortController(), tr: key => key, popup: () => new Element('dialog') };
+    const image = { url: 'blob:preview', width: 1024, height: 512 };
+    for (const size of [1, 16, 24, 31, 32, 48]) {
+        const initial = { x: image.width - size, y: image.height - size, size };
+        for (const step of ['apply', 'resize', 'cancel']) {
+            nodes.length = 0;
+            const pending = chooseCrop(app, image, initial);
+            const slider = nodes.find(n => n.type === 'range');
+            assert.equal(Number(slider.min), Math.min(size, 32));
+            assert.equal(Number(slider.value), size);
+            nodes.find(n => n.tag === 'img').onload();
+            if (step === 'resize') {
+                const surface = nodes.find(n => n.className === 'pmx-crop-surface');
+                for (const key of ['+', '-']) surface.onkeydown({ key, preventDefault() {} });
+            }
+            nodes.find(n => n.title === (step === 'cancel' ? 'cancel' : 'cropUse')).onclick();
+            assert.deepEqual(await pending, step === 'cancel' ? null : initial);
+        }
+    }
+    nodes.length = 0;
+    const fresh = chooseCrop(app, image);
+    assert.equal(nodes.find(n => n.type === 'range').min, '32');
+    app.abort.abort();
+    assert.equal(await fresh, null);
 });
 
 test('manual PNGs discard embedded data and respect CRC before decoding, while card import bypasses crop', async t => {
@@ -285,7 +333,7 @@ test('streamed EXIF cards skip raw-axis resize hints and still cap the oriented 
     assert.ok(!result.includes('eXIf') && !result.includes('aaAa'));
 });
 
-test('even tiny ICC portraits render through sRGB before the host discards profiles, while gAMA alone stays lossless', async t => {
+test('ICC and custom gAMA portraits render through sRGB before the host discards colour metadata', async t => {
     const { send, calls, paints } = harness(t, 4, 4);
     const original = png([], 4, () => [32, 67, 103]);
     // The worker hands this profile to the browser unchanged. Pixel conversion is covered by the browser test.
@@ -314,10 +362,45 @@ test('even tiny ICC portraits render through sRGB before the host discards profi
     assert.equal(inspectPng(await restored.artwork.image.arrayBuffer()).hasIcc, true);
     assert.equal(inspectPng(await restored.png.arrayBuffer()).hasIcc, false);
     assert.deepEqual(paints[2].args, [1, 1, 3, 3, 0, 1, 3, 3]);
-    const before = paints.length;
-    const normal = await send({ kind: 'open', image: make(gamma) });
-    assert.equal(paints.length, before);
-    assert.deepEqual(Buffer.from(await normal.png.arrayBuffer()), Buffer.concat([original.subarray(0, 33), gamma, original.subarray(33)]));
+    const linear = make(gamma), before = paints.length;
+    assert.equal(inspectPng(await linear.arrayBuffer()).needsSrgb, true);
+    assert.equal((await inspectFile(linear)).needsSrgb, true);
+    for (const kind of ['open', 'photo']) {
+        const converted = await send({ kind, image: linear });
+        assert.equal(converted.error, undefined);
+        assert.ok(Buffer.from(await calls.at(-1).image.arrayBuffer()).includes(gamma));
+        assert.ok(!Buffer.from(await converted.png.arrayBuffer()).includes('gAMA'));
+    }
+    assert.equal(paints.length, before + 2);
+    const archived = await send({ kind: 'save', image: linear, person, archive: { frame }, fullResolution: true });
+    assert.equal(archived.crc32, crc32(new Uint8Array(await archived.png.arrayBuffer())));
+    assert.ok(Buffer.from(await archived.png.arrayBuffer()).includes(gamma));
+    const standard = chunk('gAMA', Buffer.of(0, 0, 177, 143));
+    for (const block of [standard, Buffer.concat([gamma, chunk('sRGB', Buffer.of(0))])]) {
+        const input = make(block);
+        assert.equal((await inspectFile(input)).needsSrgb, false);
+        const normal = await send({ kind: 'open', image: input });
+        assert.equal(paints.length, before + 2);
+        assert.deepEqual(Buffer.from(await normal.png.arrayBuffer()), Buffer.concat([original.subarray(0, 33), block, original.subarray(33)]));
+    }
+});
+
+test('a small custom-gamma card bypasses the main-thread fast path only when opening', async t => {
+    const base = png([tag('chara', v2)]);
+    const image = new Blob([base.subarray(0, 33), chunk('gAMA', Buffer.of(0, 1, 134, 160)), base.subarray(33)]);
+    const sent = [];
+    replace(t, 'Worker', class {
+        postMessage(job) {
+            sent.push(job.kind);
+            queueMicrotask(() => this.onmessage({ data: { png: job.image } }));
+        }
+        terminate() {}
+    });
+    const signal = new AbortController().signal;
+    await work({ kind: 'open', image }, signal);
+    const result = await work({ kind: 'save', image, person }, signal);
+    assert.deepEqual(sent, ['open']);
+    assert.equal(inspectPng(await result.png.arrayBuffer()).needsSrgb, true);
 });
 
 test('an oriented ICC source is color-converted once and never reuses the original ICC on new pixels', async t => {

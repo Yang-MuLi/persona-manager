@@ -1,5 +1,5 @@
 import { button, make } from './dom.js';
-import { api, fetchImage } from './host.js';
+import { api, fetchImage, fileSegment } from './host.js';
 import type { Library } from './library.js';
 
 export function directory(s: Library) {
@@ -14,7 +14,7 @@ export function directory(s: Library) {
         const file = c?.avatar;
         if (!file || /[\\/\x00-\x1f]/.test(file) || !/\.png$/i.test(file)) return [];
         const name = c.name || file;
-        return [{ file, name, index: (name + ' ' + file).toLocaleLowerCase() }];
+        return [{ file, name, index: (name + ' ' + file).normalize('NFC').toLocaleLowerCase() }];
     });
     let shown = 0;
     let matches = characters;
@@ -22,19 +22,18 @@ export function directory(s: Library) {
     function paint() {
         more.remove();
         for (const item of matches.slice(shown, shown + 30)) {
-            const path = encodeURIComponent(item.file);
             const entry = button(item.name, () => {
                 pop.close();
                 s.openCard(async signal => {
                     if (!api().characters.some(c => c?.avatar === item.file)) throw new Error('missing');
-                    return fetchImage('/characters/' + path, signal, 'badPng');
+                    return fetchImage('/characters/' + fileSegment(item.file), signal, 'badPng');
                 }, item.file);
             }, undefined, 'pmx-character');
             entry.title = item.file;
             const img = make('img');
             img.alt = '';
             img.loading = 'lazy';
-            img.src = '/thumbnail?type=avatar&file=' + path;
+            img.src = '/thumbnail?type=avatar&file=' + encodeURIComponent(item.file);
             const text = entry.querySelector('span')!;
             text.append(make('small', '', item.file));
             entry.prepend(img);
@@ -46,7 +45,7 @@ export function directory(s: Library) {
     }
     let last = '';
     const filter = () => {
-        const value = search.value.trim().toLocaleLowerCase();
+        const value = search.value.trim().normalize('NFC').toLocaleLowerCase();
         if (value === last) return;
         last = value;
         shown = 0;

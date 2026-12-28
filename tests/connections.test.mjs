@@ -1,0 +1,524 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { connectedIds, connectionConflicts, reconcileOwners, stillSameChat, unconfirmedSelection, watchConnections } from '../dist/connections.js';
+import { forgetFavorite, remember } from '../dist/host.js';
+import { setImmediate as tick } from 'node:timers/promises';
+import { actions, editorTools } from '../dist/management.js';
+import { Library } from '../dist/library.js';
+
+const reusable = 'Traveler (Persona).png';
+test('owner cleanup publishes one ordered favorite list, leaving unrelated links intact', () => {
+    const ids = Array.from({ length: 120 }, (_, i) => i + ' (Persona).png');
+    let favorites = [ids[7], 'photo.png', ...ids], writes = 0;
+    const prefs = {
+        owners: Object.fromEntries(ids.map(id => [id, 'first'])),
+        get favorites() { return favorites; },
+        set favorites(next) { favorites = next; writes++; },
+    };
+    const ctx = { extensionSettings: { personaManager: prefs }, powerUserSettings: {
+        personas: Object.fromEntries(ids.map(id => [id, 'Profile'])),
+        persona_descriptions: Object.fromEntries(ids.map((id, i) => [id, { pmxIdentity: i % 3 === 1 ? 'first' : 'second' }])),
+    } };
+    reconcileOwners(ctx);
+    assert.deepEqual(favorites, [...new Set([ids[7], 'photo.png', ...ids.filter((_, i) => i % 3 === 1)])]);
+    assert.equal(writes, 1);
+    reconcileOwners(ctx);
+    assert.equal(writes, 1);
+    reconcileOwners(ctx, [ids[7]]);
+    assert.equal(writes, 1);
+});
+
+test('matching active links keeps description order and ignores inherited, missing and malformed records', () => {
+    const link = { type: 'group', id: 'team' };
+    const details = Object.assign(Object.create({ inherited: { connections: [link] } }), {
+        third: { connections: [null, { ...link, type: 'character' }, link, link] },
+        orphan: { connections: [link] }, invalid: { connections: link }, empty: null,
+        first: { connections: [link] }, second: { connections: [{ ...link, id: 'elsewhere' }] },
+    });
+    const personas = Object.assign(Object.create({ orphan: 'orphan' }), {
+        first: 'F', second: 'S', third: 'T', inherited: 'I', invalid: 'M', empty: 'E',
+    });
+    assert.deepEqual(connectedIds({ groupId: 'team', powerUserSettings: { personas, persona_descriptions: details } }),
+        ['third', 'first']);
+});
+
+test('reused native filenames lose unrelated extras only after an identity change', () => {
+    const id = reusable, plain = '123-Traveler.png';
+    const prefs = { favorites: [id, plain], cardInfo: { [id]: { notes: 'old' } }, illustrations: { [id]: { key: 'old' } } };
+    const host = { personas: { [id]: 'N', [plain]: 'N' }, persona_descriptions: { [id]: {}, [plain]: {} } };
+    const ctx = { extensionSettings: { personaManager: prefs }, powerUserSettings: host, saveSettingsDebounced: assert.fail };
+    reconcileOwners(ctx);
+    const token = prefs.owners[id];
+    assert.match(token, /^[0-9a-f]{24}$/);
+    assert.equal(host.persona_descriptions[id].pmxIdentity, token);
+    assert.deepEqual(host.persona_descriptions[plain], {});
+    host.persona_descriptions[id] = { ...host.persona_descriptions[id], description: 'ordinary change' };
+    reconcileOwners(ctx);
+    assert.equal(prefs.cardInfo[id].notes, 'old');
+    assert.equal(prefs.owners[id], token);
+    host.persona_descriptions[id] = { description: 'new persona' };
+    reconcileOwners(ctx);
+    assert.deepEqual(prefs, { favorites: [plain], owners: {}, cardInfo: {}, illustrations: {} });
+});
+
+test('a last favorite removed and added after recreation belongs to the new persona', t => {
+    const { host } = setup(t);
+    const id = reusable;
+    const prefs = { favorites: [id], owners: false };
+    host.extensionSettings = { personaManager: prefs };
+    host.powerUserSettings.personas[id] = 'Traveler';
+    host.powerUserSettings.persona_descriptions[id] = {};
+    reconcileOwners(host);
+    const token = prefs.owners[id];
+    assert.ok(token);
+    forgetFavorite(id);
+    assert.equal(host.extensionSettings.personaManager.owners[id], undefined);
+    host.powerUserSettings.persona_descriptions[id] = {};
+    remember({ favorites: [id] }, id);
+    reconcileOwners(host);
+    assert.deepEqual(host.extensionSettings.personaManager.favorites, [id]);
+    assert.notEqual(host.extensionSettings.personaManager.owners[id], token);
+});
+
+const A = 'a.png', B = 'b.png', C = 'c.png';
+const character = id => ({ type: 'character', id });
+const group = id => ({ type: 'group', id });
+const settings = () => ({
+    personas: { [A]: '甲', [B]: '乙', [C]: '丙' },
+    persona_descriptions: { [A]: { description: '甲', connections: [] }, [B]: {}, [C]: {} },
+    persona_allow_multi_connections: false,
+});
+
+function setup(t) {
+    const listeners = new Map();
+    const eventSource = {
+        on(event, action) {
+            if (!listeners.has(event)) listeners.set(event, new Set());
+            listeners.get(event).add(action);
+        },
+        removeListener(event, action) { listeners.get(event)?.delete(action); },
+        async emit(event, ...args) {
+            for (const fn of [...(listeners.get(event) ?? [])]) await fn(...args);
+        },
+    };
+    const state = {
+        name: '第一章', active: A, selections: [], requests: [], saves: 0,
+        response: () => Response.json([A, B, C]), get: id => id ?? state.active,
+    };
+    const host = {
+        eventTypes: { CHARACTER_RENAMED: 'rename', CHAT_CHANGED: 'chat', PERSONA_CHANGED: 'persona',
+            PERSONA_LOCK_CHANGED: 'lock', PERSONA_SELECTION_REQUESTED: 'choose' },
+        eventSource, powerUserSettings: settings(),
+        characters: [{ avatar: '塔.png' }, { avatar: '海.png' }],
+        groups: [{ id: 'garden' }], characterId: 0, groupId: null, chatMetadata: { persona: A },
+        getCurrentChatId: () => state.name, getRequestHeaders: () => ({}),
+        saveSettingsDebounced: () => state.saves++,
+        SlashCommandParser: { commands: {
+            'persona-get': { callback: args => state.get(args.persona) },
+            'persona-set': { callback: async (args, value) => {
+                state.selections.push({ args, value });
+                state.active = value;
+                await eventSource.emit('persona', value);
+                return '';
+            } },
+        } },
+    };
+    const previous = globalThis.window;
+    globalThis.window = { SillyTavern: { getContext: () => ({ ...host }) } };
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+        state.requests.push({ url, init });
+        return state.response();
+    });
+    const stop = watchConnections();
+    t.after(() => {
+        stop();
+        if (previous === undefined) delete globalThis.window;
+        else globalThis.window = previous;
+    });
+    const go = (target, lock, name = '第一章') => {
+        host.characterId = typeof target === 'number' ? target : null;
+        host.groupId = typeof target === 'string' ? target : null;
+        host.chatMetadata = lock == null ? {} : { persona: lock };
+        state.name = name;
+        return eventSource.emit('chat', name);
+    };
+    return { host, state, go, stop, listeners, emit: eventSource.emit };
+}
+
+test('rename moves exact avatar connections once and keeps groups, foreign fields and other owners', async t => {
+    const { host, state, emit, stop, listeners } = setup(t);
+    const from = '塔.png', to = '塔新名.png';
+    const records = host.powerUserSettings.persona_descriptions;
+    const extra = { type: 'foreign', id: from, note: 'stay' };
+    const existing = { ...character(to), note: 'keep' };
+    records[A].connections = [character(from), group(from), character(from), existing, extra, null, character('塔')];
+    records[B].connections = [{ ...character(from), custom: 8 }, group(to)];
+    records[C].connections = [character(to), character('other.png'), character('other.png')];
+    const other = records[C].connections;
+    for (const args of [[from], [from, null], [from, from], [null, to], ['塔.PNG', to]]) await emit('rename', ...args);
+    assert.equal(state.saves, 0);
+    await emit('rename', from, to);
+    await emit('rename', from, to);
+    assert.equal(state.saves, 1);
+    assert.deepEqual(records[A].connections, [existing, group(from), extra, null, character('塔')]);
+    assert.deepEqual(records[B].connections, [{ ...character(to), custom: 8 }, group(to)]);
+    assert.equal(records[A].description, '甲');
+    assert.equal(records[C].connections, other);
+    assert.deepEqual(connectionConflicts(A, host.powerUserSettings), [character(to)]);
+    stop();
+    stop();
+    await emit('rename', to, 'other.png');
+    assert.equal(state.saves, 1);
+    assert.ok([...listeners.values()].every(set => !set.size));
+});
+
+test('restored exclusive conflicts are reported by type and ID without editing either record', () => {
+    const data = settings(), records = data.persona_descriptions;
+    records[A].connections = [character('one'), group('two'), group('one'), character('one'), null, group('stale')];
+    records[B].connections = [group('two'), character('one'), group('two')];
+    records[C].connections = { invalid: true };
+    records['missing.png'] = { connections: [group('stale')] };
+    const before = structuredClone(data);
+    const conflicts = connectionConflicts(A, data);
+    assert.deepEqual(conflicts, [character('one'), group('two')]);
+    assert.deepEqual(connectionConflicts(B, data), [group('two'), character('one')]);
+    assert.deepEqual(connectionConflicts('missing.png', data), []);
+    conflicts[0].id = 'changed';
+    assert.deepEqual(data, before);
+    assert.deepEqual(connectionConflicts(A, { ...data, persona_allow_multi_connections: true }), []);
+});
+
+test('same-name chat switches use an existing explicit chat lock for characters and groups only once', async t => {
+    const { go, state, emit, host } = setup(t);
+    await go(1, B);
+    assert.equal(state.active, B);
+    await go('garden', A);
+    assert.equal(state.active, A);
+    state.active = C;
+    await emit('persona', C);
+    await emit('chat', state.name);
+    assert.equal(state.active, C);
+    assert.deepEqual(state.selections, [B, A].map(value => ({ args: { mode: 'lookup' }, value })));
+    assert.equal(state.requests.length, 2);
+    assert.ok(state.requests.every(({ url, init }) => url === '/api/avatars/get' && init.method === 'POST'));
+    assert.equal(host.chatMetadata.persona, A);
+    assert.equal(state.saves, 0);
+});
+
+test('different names, unlocked connections, active locks and stale event data are left to the host', async t => {
+    const { host, state, go, emit } = setup(t);
+    host.powerUserSettings.default_persona = B;
+    host.powerUserSettings.persona_allow_multi_connections = true;
+    host.powerUserSettings.persona_descriptions[A].connections = [character('海.png')];
+    host.powerUserSettings.persona_descriptions[B].connections = [character('海.png')];
+    await go(1, B, '第二章');
+    await go(0, B);
+    await go(1, null);
+    const request = { personas: [A, B], selected: undefined };
+    await emit('choose', request);
+    assert.equal(request.selected, undefined);
+    await go(0, A);
+    await go('garden', 'missing.png');
+    await go(1, ' b.png');
+    await go(0, A);
+    host.characterId = 1;
+    host.chatMetadata.persona = B;
+    await emit('chat', state.name); // 旧元数据仍挂在加载中的新对象上。
+    await emit('chat', '迟到的事件');
+    await go(0, B);
+    await go(null, B);
+    await go(1, B);
+    assert.deepEqual(state.requests, []);
+    assert.deepEqual(state.selections, []);
+});
+
+test('a rename reload or manual choice made during loading does not count as a missed chat lock', async t => {
+    const { state, host, emit, go } = setup(t);
+    await emit('rename', '塔.png', '新塔.png');
+    host.characters[0].avatar = '新塔.png';
+    await go(0, B);
+    host.characterId = 1;
+    state.active = C;
+    await emit('persona', C);
+    await go(1, B);
+    assert.equal(state.active, C);
+    assert.deepEqual(state.requests, []);
+    assert.deepEqual(state.selections, []);
+});
+
+test('a missing avatar or failed verification never creates a persona, clears the lock or falls back by name', async t => {
+    const { host, state, go } = setup(t);
+    state.response = () => Response.json([A]);
+    await go(1, B);
+    state.response = () => new Response(null, { status: 503 });
+    await go(0, B);
+    state.response = () => { throw Error('offline'); };
+    await go(1, B);
+    state.response = () => Response.json([A, B]);
+    state.get = () => A;
+    await go(0, B);
+    assert.equal(state.requests.length, 4);
+    assert.deepEqual(state.selections, []);
+    assert.equal(host.chatMetadata.persona, B);
+    assert.equal(state.saves, 0);
+});
+
+for (const reason of ['persona', 'lock', 'choose', 'new chat', 'unmount', 'metadata', 'manual without event']) {
+    test('pending avatar lookup yields to ' + reason, async t => {
+        const { state, go, emit, host, stop } = setup(t);
+        const started = Promise.withResolvers(), wait = Promise.withResolvers();
+        state.response = () => { started.resolve(); return wait.promise; };
+        const switching = go(1, B);
+        await started.promise;
+        if (reason === 'unmount') stop();
+        else if (reason === 'new chat') await go(0, C, '第三章');
+        else if (reason === 'metadata') host.chatMetadata = { persona: B };
+        else if (reason === 'manual without event') state.active = C;
+        else await emit(reason);
+        wait.resolve(Response.json([A, B, C]));
+        await switching;
+        assert.deepEqual(state.selections, []);
+        if (reason === 'unmount') assert.ok(state.requests[0].init.signal.aborted);
+    });
+}
+
+test('a change during persona-get invalidates the final lookup command before it can switch', async t => {
+    const { state, host, go } = setup(t);
+    const started = Promise.withResolvers(), wait = Promise.withResolvers();
+    state.get = id => {
+        if (!id) return state.active;
+        started.resolve();
+        return wait.promise;
+    };
+    const switching = go(1, B);
+    await started.promise;
+    host.chatMetadata.persona = C;
+    wait.resolve(B);
+    await switching;
+    assert.deepEqual(state.selections, []);
+});
+
+test('same chat name follows the explicit lock, only connection or default in that order', async t => {
+    const { host, state, go } = setup(t);
+    const settings = host.powerUserSettings;
+    settings.default_persona = C;
+    settings.persona_descriptions[B].connections = [character('海.png'), group('garden')];
+    await go(1, null);
+    assert.equal(state.active, B);
+    assert.deepEqual(host.chatMetadata, {});
+    await go(0, null);
+    assert.equal(state.active, C);
+    await go('garden', null);
+    assert.equal(state.active, B);
+    await go(1, A);
+    assert.equal(state.active, A);
+    settings.persona_descriptions[B].connections = [];
+    await go('garden', null);
+    assert.equal(state.active, C);
+    assert.deepEqual(host.chatMetadata, {});
+    assert.equal(state.saves, 0);
+});
+
+test('the active target respects descriptor order and keeps character and group IDs separate', t => {
+    const { host } = setup(t);
+    host.powerUserSettings.persona_descriptions = {
+        [B]: { connections: [character('塔.png')] },
+        [C]: { connections: [group('塔.png')] },
+        [A]: { connections: [character('塔.png')] },
+    };
+    assert.deepEqual(connectedIds(host), [B, A]);
+    const same = stillSameChat();
+    assert.ok(same());
+    host.characterId = null;
+    assert.deepEqual(connectedIds(host), []);
+    host.groupId = '塔.png';
+    assert.deepEqual(connectedIds(host), [C]);
+    assert.equal(same(), false);
+});
+
+test('a real selection clears an uncertain current persona, lock changes alone do not', async t => {
+    const { host, emit } = setup(t);
+    unconfirmedSelection.add(host.powerUserSettings);
+    await emit('lock', { type: 'default' });
+    await emit('lock', { type: 'chat' });
+    assert.ok(unconfirmedSelection.has(host.powerUserSettings));
+    await emit('persona', B);
+    assert.equal(unconfirmedSelection.has(host.powerUserSettings), false);
+});
+
+test('only a long native title can be ignored for automatic selection', async t => {
+    const { host, state, go } = setup(t);
+    const title = '星'.repeat(301), records = host.powerUserSettings.persona_descriptions;
+    records[B].title = title;
+    Object.assign(records[C], { title, description: 42 });
+    await go(1, B);
+    await go('garden', C);
+    records[A].title = title;
+    host.extensionSettings = { personaManager: { cardInfo: { [A]: { notes: 42 } } } };
+    await go(0, A);
+    assert.deepEqual(state.selections.map(s => s.value), [B]);
+    assert.equal(records[B].title, title);
+    assert.equal(state.saves, 0);
+});
+
+test('no automatic guess for ambiguous connections, missing avatars or a broken explicit lock', async t => {
+    const { host, state, go } = setup(t);
+    const settings = host.powerUserSettings;
+    settings.default_persona = C;
+    settings.persona_descriptions[A].connections = [character('海.png')];
+    settings.persona_descriptions[B].connections = [character('海.png'), group('garden')];
+    await go(1, null);
+    await go(0, 'missing.png');
+    assert.equal(state.requests.length, 0);
+    state.response = () => Response.json([A, C]);
+    await go('garden', null);
+    assert.equal(state.requests.length, 1);
+    assert.deepEqual(state.selections, []);
+});
+
+for (const action of ['default', 'character link', 'reload', 'chat lock', 'new target']) {
+    test('same-name lookup interrupted by ' + action, async t => {
+        const { host, state, go, emit } = setup(t);
+        const started = Promise.withResolvers(), wait = Promise.withResolvers();
+        state.response = () => { started.resolve(); return wait.promise; };
+        const selecting = go(1, B);
+        await started.promise;
+        if (action === 'default') {
+            host.powerUserSettings.default_persona = A;
+            await emit('lock', { type: 'default' });
+        } else if (action === 'character link') {
+            host.powerUserSettings.persona_descriptions[A].connections = [character('海.png')];
+            await emit('lock', { type: 'character' });
+        } else if (action === 'reload') await go(1, B);
+        else if (action === 'chat lock') {
+            host.chatMetadata.persona = A;
+            await emit('lock', { type: 'chat' });
+        } else await go('garden', A);
+        wait.resolve(Response.json([A, B, C]));
+        await selecting;
+        assert.equal(state.active, ['default', 'character link', 'reload'].includes(action) ? B : A);
+        assert.equal(state.requests.length, 1);
+    });
+}
+
+// Exercise the real action and editor callbacks without a browser or the host's confirmation dialog.
+function controls(t) {
+    const env = setup(t), notices = [], native = [];
+    class Element extends EventTarget {
+        children = [];
+        classList = { add() {}, remove() {} };
+        append(...nodes) { this.children.push(...nodes); }
+        contains(node) { return node === this || this.children.some(c => c.contains(node)); }
+        setAttribute(key, value) { this[key] = value; }
+        find(label) { return this['aria-label'] === label ? this : this.children.map(c => c.find(label)).find(Boolean); }
+        close() { this.open = false; }
+        showModal() { this.open = true; }
+    }
+    const previous = globalThis.document;
+    globalThis.document = {
+        body: new Element(), createElement: () => new Element(), createElementNS: () => new Element(),
+        querySelector: selector => selector === '#sync_name_button' ? { click: () => native.push(env.state.active) } : null,
+    };
+    t.after(() => { if (previous) globalThis.document = previous; else delete globalThis.document; });
+    const ui = new Library({ text: key => key, readable: error => error.message }, () => {}, () => {});
+    ui.active = ui.form.id = A;
+    ui.form.user.name = '甲';
+    ui.note = message => notices.push(message);
+    ui.draw = () => {};
+    ui.modal.showModal();
+    ui.modal.append(ui.panel);
+    const sync = () => {
+        const menu = new Element();
+        ui.popup = () => menu;
+        actions(ui, A);
+        return menu.find('sync');
+    };
+    return { ...env, ui, sync, native, notices };
+}
+
+test('a pending same-name selection cannot hand the old identity to history sync', async t => {
+    const { state, go, ui, sync, native, notices } = controls(t);
+    const started = Promise.withResolvers(), wait = Promise.withResolvers();
+    state.response = () => { started.resolve(); return wait.promise; };
+    const selecting = go(1, B);
+    await started.promise;
+    sync().onclick();
+    await tick();
+    wait.resolve(Response.json([A, B]));
+    await selecting;
+    assert.equal(state.active, B);
+    assert.deepEqual(native, []);
+    assert.ok(ui.modal.open);
+    assert.ok(notices.includes('staleAction'));
+});
+
+for (const change of ['none', 'persona', 'chat', 'lock']) {
+    test('legacy sync rechecks the menu after draft confirmation: ' + change, async t => {
+        const { state, host, ui, sync, native } = controls(t);
+        let confirm;
+        ui.dirty = true;
+        ui.confirm = (_, __, action) => { confirm = action; };
+        sync().onclick();
+        if (change === 'persona') state.active = B;
+        if (change === 'chat') host.characterId = 1;
+        if (change === 'lock') host.chatMetadata.persona = B;
+        confirm();
+        await tick();
+        assert.deepEqual(native, change === 'none' ? [A] : []);
+        assert.equal(ui.modal.open, change !== 'none');
+    });
+}
+
+for (const change of ['none', 'cancel', 'persona', 'temporary name', 'chat', 'reload', 'pending']) {
+    test('confirmed history sync uses the exact displayed identity and chat: ' + change, async t => {
+        const { host, state, ui, sync, native, go } = controls(t);
+        const calls = [];
+        host.name1 = '甲$&';
+        host.SlashCommandParser.commands['persona-sync'] = {
+            callback: args => calls.push({ args, name: host.name1, id: state.active }),
+        };
+        ui.words.text = key => key === 'syncConfirm' ? 'Sync as {{name}}?' : key;
+        let confirm;
+        ui.confirm = (message, _, action) => {
+            assert.equal(message, 'Sync as 甲$&?');
+            confirm = action;
+        };
+        sync().onclick();
+        await tick();
+        assert.equal(typeof confirm, 'function');
+        assert.deepEqual(calls, []);
+        if (change === 'persona') state.active = B;
+        if (change === 'temporary name') host.name1 = '临时姓名';
+        if (change === 'chat') host.characterId = 1;
+        if (change === 'reload') host.chatMetadata = { persona: A };
+        const wait = Promise.withResolvers();
+        state.response = () => wait.promise;
+        const selecting = change === 'pending' && go(1, B);
+        if (change !== 'cancel') confirm();
+        await tick();
+        wait.resolve(Response.json([A, B]));
+        await selecting;
+        assert.deepEqual(native, []);
+        assert.deepEqual(calls, change === 'none' ? [{ args: { quiet: 'true' }, name: '甲$&', id: A }] : []);
+        assert.equal(ui.modal.open, change !== 'none');
+    });
+}
+
+test('token failures belong only to the same visible editor and unchanged text', async t => {
+    const { host, ui, notices } = controls(t);
+    for (const action of ['switch', 'edit', 'stay']) {
+        const result = Promise.withResolvers();
+        host.getTokenCountAsync = () => result.promise;
+        const area = document.createElement('textarea');
+        area.value = '旧正文';
+        const row = editorTools(ui, area);
+        ui.panel.append(row, area);
+        row.find('tokens').onclick();
+        await tick();
+        if (action === 'switch') ui.panel.children = [];
+        if (action === 'edit') area.value = '新正文';
+        result.reject(Error('offline'));
+        await tick();
+        assert.deepEqual(notices, action === 'stay' ? ['failed'] : []);
+    }
+});

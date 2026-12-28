@@ -78,6 +78,87 @@ test('legacy and nested cards resolve metadata without reviving explicitly clear
     }
 });
 
+test('a compatibility card missing data.name borrows only the name and never shares its retired mirror', () => {
+    const legacy = {
+        name: '  青葵  ', description: 'OLD_BODY', personality: 'OLD_PERSONALITY',
+        creatorcomment: 'OLD_NOTES', creator_notes: 'OLD_ALIAS', tags: ['OLD_TAG'],
+        character_book: { name: 'OLD_BOOK', entries: [] },
+        extensions: { personaManager: { version: 1, caption: 'OLD_TITLE' } },
+    };
+    for (const [spec, format] of [['chara_card_v2', 'V2'], ['chara_card_v3', 'V3'], [undefined, 'V2']]) {
+        for (const extra of [{ creator_notes: '', tags: [] }, {}]) {
+            const input = { ...legacy, spec, data: { description: '新的公开描述', personality: '', ...extra } };
+            const before = structuredClone(input);
+            const card = extract(input);
+            assert.equal(card.format, format);
+            assert.deepEqual(card.profile, { ...emptyProfile(), name: '青葵', body: '新的公开描述' });
+            assert.equal(card.fromManager, false);
+            assert.equal(card.book, undefined);
+            const shared = forCharacter({ ...card.profile, body: selectText(card, true, true) }, card.book);
+            assert.equal(shared.data.description, '新的公开描述');
+            assert.equal(shared.data.creator_notes, '');
+            assert.deepEqual(shared.data.tags, []);
+            assert.doesNotMatch(JSON.stringify({ card, shared }), /OLD_/);
+            assert.deepEqual(input, before);
+        }
+    }
+    const input = { ...legacy, spec: 'chara_card_v3', data: {
+        description: '', personality: '公开性格', creator_notes: '公开注释', tags: ['公开标签'], character_book: lore,
+    } };
+    const card = extract(input);
+    assert.equal(selectText(card, true, false), '公开性格');
+    assert.equal(card.profile.notes, '公开注释');
+    assert.deepEqual(card.profile.tags, ['公开标签']);
+    assert.equal(card.book.name, lore.name);
+    for (const name of ['', null, '   ', 7]) {
+        assert.throws(() => extract({ ...input, data: { ...input.data, name } }), /noName/);
+    }
+    assert.throws(() => extract({ spec: input.spec, data: input.data }), /noName/);
+    assert.equal(extract({ ...legacy, data: { unrelated: true } }).format, 'V1');
+});
+
+test('conflicting names never attach retired outer notes or tags to the new identity', () => {
+    for (const card of [v2, v3, {}]) {
+        const mirror = { ...card, name: '旧姓名', creatorcomment: 'OLD_NOTE', creator_notes: 'OLD_ALIAS', tags: ['OLD_TAG'] };
+        const current = { name: '新姓名', description: '新正文' };
+        for (const extra of [{}, { creator_notes: null, tags: null }, { creator_notes: '', tags: [] }]) {
+            const source = { ...mirror, data: { ...current, ...extra } };
+            const { profile } = extract(source);
+            assert.deepEqual(profile, { ...emptyProfile(), name: '新姓名', body: '新正文' });
+            const exported = forCharacter(profile);
+            assert.equal(exported.data.creator_notes, '');
+            assert.deepEqual(exported.data.tags, []);
+            assert.doesNotMatch(JSON.stringify(exported), /OLD_/);
+        }
+        const keep = extract({ ...mirror, data: { ...current, creatorcomment: '新备注', tags: ['新标签'] } });
+        assert.equal(keep.profile.notes, '新备注');
+        assert.deepEqual(keep.profile.tags, ['新标签']);
+        assert.equal(extract({ ...mirror, name: ' 新姓名 ', data: current }).profile.notes, 'OLD_NOTE');
+        assert.equal(extract({ creatorcomment: '共享备注', data: current }).profile.notes, '共享备注');
+    }
+});
+
+test('declared V2 or V3 needs an object payload even with a readable top-level mirror', () => {
+    const old = { name: '旧卡', description: '撤回的正文', creatorcomment: '旧备注' };
+    for (const spec of ['chara_card_v2', 'chara_card_v3']) {
+        for (const field of [{}, ...[null, false, 0, 'invalid', []].map(data => ({ data }))]) {
+            assert.throws(() => extract({ spec, ...old, ...field }), { message: 'badText' });
+        }
+        assert.equal(extract({ ...old, spec, data: { description: '新正文' } }).profile.body, '新正文');
+    }
+    assert.equal(extract({ ...old, data: null }).format, 'V1');
+});
+
+test('legacy participant markers prompt review without changing the role swap grammar', () => {
+    for (const name of ['USER', 'Bot', 'char', 'GROUP', 'charIfNotGroup']) {
+        const marker = '<' + name + '>';
+        assert.equal(hasOtherMacros(marker), true);
+        assert.equal(hasOtherMacros('{{char}} ' + marker), true);
+        assert.equal(turn('{{char}} ' + marker), '{{user}} ' + marker);
+    }
+    assert.equal(hasOtherMacros('<character> <username> < bot > {{ USER }} {{char}}'), false);
+});
+
 test('legacy tag strings use typed delimiters while commas in tag arrays stay literal', () => {
     const input = ' 航海，地图,旧港，,\r\n航海\n Cafe\u0301，Café，';
     for (const source of [{ name: 'A', tags: input }, { data: { name: 'A', tags: input } },

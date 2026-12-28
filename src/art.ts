@@ -1,5 +1,6 @@
 import { api, fetchImage, hasItem, portrait, preferences, remember } from './host.js';
-import { dataUrl, work } from './jobs.js';
+import { boundedRead, dataUrl, work } from './jobs.js';
+import type { BackupFrame } from './profile.js';
 import type { Crop, ImageFormat } from './worker.js';
 
 const folder = 'Persona-Manager';
@@ -30,6 +31,26 @@ export function artUrl(art: Artwork, gallery = false) {
     return base + art.key + (gallery && art.scaled ? '-cover.png' : '.' + art.format);
 }
 
+export function sameArt(a?: Artwork | null, b?: Artwork | null) {
+    return a === b || !!a && !!b && a.key === b.key && a.format === b.format && a.scaled === b.scaled &&
+        a.width === b.width && a.height === b.height && a.crop.x === b.crop.x && a.crop.y === b.crop.y && a.crop.size === b.crop.size;
+}
+
+function coverFrame(art: Artwork): BackupFrame {
+    const ratio = Math.min(1, 1024 / Math.max(art.width, art.height));
+    const scaled = (n: number) => Math.round(n * ratio);
+    const width = Math.max(1, scaled(art.width)), height = Math.max(1, scaled(art.height));
+    const size = Math.min(width, height, Math.max(1, scaled(art.crop.size)));
+    return { width, height, crop: { size, x: Math.min(width - size, scaled(art.crop.x)), y: Math.min(height - size, scaled(art.crop.y)) } };
+}
+
+// 导出和备份使用同一份尺寸。只有备份会把取景位置写进 PNG。
+export function exportArt(art: Artwork, cover: boolean) {
+    const frame = cover ? coverFrame(art) : { width: art.width, height: art.height, crop: art.crop };
+    const format: ImageFormat = cover ? 'png' : art.format;
+    return { frame, expectedSize: { width: frame.width, height: frame.height, format } };
+}
+
 export async function readArtwork(art: Artwork, signal: AbortSignal, cover = false) {
     try { return await fetchImage(artUrl(art, cover), signal, 'photoFail'); }
     catch (e) {
@@ -58,73 +79,125 @@ async function send(endpoint: 'upload' | 'delete', body: BodyInit) {
     });
 }
 
-async function upload(blob: Blob, path: string) {
+// 回执可能在文件写入后中断。只核对本次随机生成的路径，绝不读取或删除响应提供的其他地址。
+async function uploadedBytesMatch(blob: Blob, path: string) {
+    return boundedRead(new AbortController(), async signal => {
+        const file = await fetchImage(path, signal, 'photoFail');
+        if (file.size !== blob.size) return false;
+        const step = 256 * 1024;
+        for (let i = 0; i < file.size; i += step) {
+            if (signal.aborted) return false;
+            const a = new Uint8Array(await blob.slice(i, i + step).arrayBuffer());
+            const b = new Uint8Array(await file.slice(i, i + step).arrayBuffer());
+            for (let j = 0; j < a.length; j++) if (a[j] !== b[j]) return false;
+        }
+        return true;
+    }).catch(() => false);
+}
+
+async function upload(blob: Blob, path: string, paths: string[]) {
     const filename = path.slice(base.length);
     const format = filename.slice(filename.lastIndexOf('.') + 1);
     const encoded = await dataUrl(blob);
     // Base64 不含引号，用 Blob 拼合请求，避免 stringify 再复制整张原图的大字符串。
     const prefix = JSON.stringify({ ch_name: folder, filename, format }).slice(0, -1);
     const body = new Blob([prefix, ',"image":"', encoded.slice(encoded.lastIndexOf(',') + 1), '"}'], { type: 'application/json' });
-    const response = await send('upload', body);
-    if (!response.ok || (await response.json())?.path !== path) throw new Error('artSaveFail');
+    try {
+        const response = await send('upload', body);
+        if (response.ok && (await response.json())?.path === path) {
+            paths.push(path);
+            return;
+        }
+    } catch {
+        // 请求中断或回执损坏时仍有可能已经写入。
+    }
+    if (await uploadedBytesMatch(blob, path)) paths.push(path);
+    throw new Error('artSaveFail');
 }
 
 export function linkArtwork(id: string, art?: Artwork) {
     const previous = preferences().illustrations ?? {};
-    if (Object.hasOwn(previous, id) ? previous[id] === art : !art) return;
+    if (art ? sameArt(artwork(id, previous), art) : !Object.hasOwn(previous, id)) return;
     const next = { ...previous };
     if (art) Object.defineProperty(next, id, { value: art, enumerable: true, writable: true, configurable: true });
     else delete next[id];
-    remember({ illustrations: next });
+    remember({ illustrations: next }, id);
 }
 
 function samePixels(expected: HTMLImageElement | ImageBitmap, actual: HTMLImageElement) {
-    const ctx = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(16, 32).getContext('2d')
-        : Object.assign(document.createElement('canvas'), { width: 16, height: 32 }).getContext('2d');
-    if (!ctx) return true;
-    ctx.drawImage(expected, 0, 0, 16, 16);
-    ctx.drawImage(actual, 0, 16, 16, 16);
-    const pixels = ctx.getImageData(0, 0, 16, 32).data;
-    let difference = 0;
-    const length = pixels.length / 2;
-    for (let i = 0; i < length; i++) difference += Math.abs(pixels[i]! - pixels[i + length]!);
-    return difference <= length * 3;
+    const { naturalWidth: width, naturalHeight: height } = actual;
+    if (!width || !height || width > 1024 || height > 1024) return false;
+    // 原尺寸分条逐像素核对，眼睛、饰品等局部修改不会被整图均值掩盖。单次回读最多 1 MiB。
+    const rows = Math.min(height, Math.floor(128 * 1024 / width));
+    const options = { willReadFrequently: true };
+    const ctx = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(width, rows * 2).getContext('2d', options)
+        : Object.assign(document.createElement('canvas'), { width, height: rows * 2 }).getContext('2d', options);
+    if (!ctx || !('getImageData' in ctx)) throw new Error('avatarPending');
+    const length = width * rows;
+    for (let y = 0; y < height; y += rows) {
+        const n = Math.min(rows, height - y);
+        // copy 先清掉上一条，透明像素不能与旧画面混合。
+        ctx.globalCompositeOperation = 'copy';
+        ctx.drawImage(expected, 0, y, width, n, 0, 0, width, n);
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.drawImage(actual, 0, y, width, n, 0, rows, width, n);
+        const pixels = ctx.getImageData(0, 0, width, rows * 2).data;
+        if (ctx.isContextLost?.() || pixels.length !== length * 8) throw new Error('avatarPending');
+        // 每个像素的 RGBA 一起比较，共用原缓冲区，透明度也不能漏。
+        const rgba = new Uint32Array(pixels.buffer, pixels.byteOffset, length * 2);
+        for (let i = 0; i < width * n; i++) if (rgba[i] !== rgba[i + length]) return false;
+    }
+    return true;
 }
 
-// 酒馆在头像上传失败、改用默认头像时仍可能返回成功 ID。先复用宿主缓存，只在异常时重新取一次头像。
-export async function confirmAvatar(id: string, preview: string, card?: Blob) {
+// 重新应用取景只读一次。刚上传的头像可能稍晚才可见，写入确认允许再试一次。
+export async function avatarMatches(id: string, preview: string, options: { signal: AbortSignal } | { uploaded: Blob | undefined }) {
+    const signal = 'signal' in options ? options.signal : undefined;
+    const card = 'uploaded' in options ? options.uploaded : undefined;
+    if (signal?.aborted) return false;
     const expected = new Image(), actual = new Image();
     expected.src = preview;
     const path = portrait(id);
     let timer: number | undefined;
+    let cancel!: () => void;
     try {
-        const limit = new Promise<never>((_, reject) => { timer = window.setTimeout(reject, 10000); });
+        const limit = new Promise<never>((_, reject) => {
+            cancel = () => reject();
+            signal?.addEventListener('abort', cancel, { once: true });
+            timer = window.setTimeout(cancel, 10000);
+        });
         const ready = expected.decode();
-        for (const fresh of [false, true]) {
-            actual.src = fresh ? path + '?pmx=' + Date.now() : path;
+        for (const retry of (signal ? [false] : [false, true])) {
+            actual.src = path + '?pmx=' + uniqueKey();
             const [, ok] = await Promise.race([Promise.all([ready, actual.decode().then(() => true, () => false)]), limit]);
             if (!ok || expected.naturalWidth !== actual.naturalWidth || expected.naturalHeight !== actual.naturalHeight) continue;
-            if (samePixels(expected, actual)) return;
-            // 成品卡可能带 gAMA 等色彩信息。酒馆重编码 PNG 会丢弃它们，按未转换的像素再核对一次。
-            if (fresh && card && typeof createImageBitmap === 'function') {
+            if (samePixels(expected, actual)) return true;
+            // 酒馆重编码 PNG 时可能去掉色彩信息，再按成品卡的原始像素核对一次。
+            if (retry && card && typeof createImageBitmap === 'function') {
                 const raw = createImageBitmap(card, { colorSpaceConversion: 'none' }).then(bitmap => {
-                    try { return !!actual.naturalWidth && samePixels(bitmap, actual); }
+                    try { return bitmap.width === actual.naturalWidth && bitmap.height === actual.naturalHeight && samePixels(bitmap, actual); }
                     finally { bitmap.close(); }
                 });
-                if (await Promise.race([raw, limit])) return;
+                if (await Promise.race([raw, limit])) return true;
             }
         }
     } catch {
         // 超时、解码失败和头像不匹配均应保留草稿。
     } finally {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
         expected.removeAttribute('src');
         actual.removeAttribute('src');
     }
-    throw new Error('avatarPending');
+    return false;
 }
 
-// 只回收本次尝试中新建、已获服务器确认且未绑定的文件。已保存的原件可能仍由副本或备份引用。
+// 酒馆在头像上传失败、改用默认头像时仍可能返回成功 ID。
+export async function confirmAvatar(id: string, preview: string, card?: Blob) {
+    if (!await avatarMatches(id, preview, { uploaded: card })) throw new Error('avatarPending');
+}
+
+// 只回收本次尝试中新建、已由服务器确认或逐字节核实且未绑定的文件。
 async function undo(paths: string[]) {
     await Promise.allSettled(paths.map(path => send('delete', JSON.stringify({ path }))));
 }
@@ -140,14 +213,8 @@ export async function storeWithArtwork(pending: DraftArt | undefined, write: () 
     const paths: string[] = [];
     if (!saved) {
         try {
-            const full = artUrl(art);
-            await upload(source.image, full);
-            paths.push(full);
-            if (art.scaled) {
-                const cover = artUrl(art, true);
-                await upload(source.preview, cover);
-                paths.push(cover);
-            }
+            await upload(source.image, artUrl(art), paths);
+            if (art.scaled) await upload(source.preview, artUrl(art, true), paths);
         } catch {
             await undo(paths);
             throw new Error('artSaveFail');

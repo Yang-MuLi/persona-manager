@@ -11,12 +11,6 @@ button.pmx-entry {
 button.pmx-entry:hover, button.pmx-entry:focus-visible {
     background: color-mix(in srgb, var(--SmartThemeQuoteColor, currentColor) 18%, transparent); opacity: 1;
 }
-#leftSendForm button.pmx-quick {
-    width: var(--bottomFormIconSize, 32px); height: var(--bottomFormIconSize, 32px);
-    font-size: calc(var(--bottomFormIconSize, 32px) * .74); margin: 0; padding: 0;
-    align-self: center; border: none; opacity: .78; flex-shrink: 0;
-}
-#leftSendForm button.pmx-quick:hover { opacity: 1; }
 
 /* 酒馆会把提示容器移进最上层对话框。成功提示让开工具栏，警告和错误仍可点击。 */
 #pmx-window #toast-container.toast-top-center > .toast-success {
@@ -447,10 +441,11 @@ body.no-blur #pmx-window, body.no-blur #pmx-window .pmx-pop {
 #pmx-window .pmx-indicators > span { border-radius: 6px; color: var(--pmx-text); background: var(--pmx-chip); padding: 3px; font-size: 11px; }
 #pmx-window .pmx-rows .pmx-indicators { top: auto; bottom: 2px; left: 1px; gap: 0; }
 #pmx-window .pmx-rows .pmx-indicators > span { font-size: 9px; padding: 2px; }
-#pmx-window .pmx-editor-tools { gap: 5px; }
+#pmx-window .pmx-description-head { flex-wrap: wrap; row-gap: 3px; }
+#pmx-window .pmx-editor-tools { gap: 5px; flex-wrap: wrap; margin-inline-start: auto; }
 #pmx-window .pmx-editor-tools .pmx-btn { min-height: 25px; font-size: 12px; padding: 1px 5px; }
 #pmx-window .pmx-editor-tools .pmx-icon { width: 26px; font-size: 14px; }
-#pmx-window .pmx-description-head label { font-weight: 550; }
+#pmx-window .pmx-description-head label { font-weight: 550; flex-basis: auto; }
 #pmx-window .pmx-pop .pmx-pop-head { border-bottom: 1px solid var(--pmx-line); padding-bottom: 11px; margin-bottom: 15px; }
 #pmx-window .pmx-pop-head h3 { margin: 0; font-size: 18px; }
 #pmx-window .pmx-pop.pmx-tools { width: min(485px, 94vw); padding: 17px 21px 21px; }
@@ -495,7 +490,7 @@ body.no-blur #pmx-window, body.no-blur #pmx-window .pmx-pop {
     #pmx-window .pmx-pop.pmx-tools { padding: 13px; }
 }
 @media (max-width: 372px) {
-    #pmx-window:not(.pmx-detail) .pmx-head .pmx-import span, #pmx-window .pmx-editor-tools span.pmx-muted { display: none; }
+    #pmx-window:not(.pmx-detail) .pmx-head .pmx-import span { display: none; }
     #pmx-window .pmx-toolgrid .pmx-btn { font-size: 12px; }
 }
 

@@ -1,5 +1,6 @@
 import { button, icon, make, type Glyph } from './dom.js';
-import { api, linkFlags, links, type Lock } from './host.js';
+import { api, current, linkFlags, links, type Lock } from './host.js';
+import { connectionConflicts, selectionPending, stillSameChat } from './connections.js';
 import { artwork } from './art.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
@@ -9,8 +10,6 @@ import { characterCount } from './profile.js';
 const targets = {
     stats: '#PersonaManagement .user_stats_button',
     restore: '#personas_restore',
-    sync: '#sync_name_button',
-    editBook: '#persona_lore_button',
     originalHelp: '#PersonaManagement h3 a',
 };
 const switches = {
@@ -19,20 +18,45 @@ const switches = {
     autoLock: 'persona_auto_lock',
 };
 
-function nativeButton(s: Library, key: keyof typeof targets, glyph: Glyph, pop?: HTMLDialogElement, small = false) {
+function nativeButton(s: Library, key: keyof typeof targets, glyph: Glyph, pop?: HTMLDialogElement) {
     const el = document.querySelector<HTMLElement>(targets[key]);
-    const ready = key === 'sync' ? () => {
-        if (s.form.id && links(s.form.id, api(), false).hasChat) return true;
-        s.note(s.tr('syncNeedsChat'), true);
-        return false;
-    } : undefined;
     const action = button(s.tr(key), () => {
         if (!el) return;
         if (key === 'originalHelp') { el.click(); return; }
         pop?.close();
-        if (!ready || ready()) s.leave(() => el.click(), ready);
-    }, glyph, '', small);
+        s.leave(() => el.click());
+    }, glyph);
     if (!el) { action.disabled = true; action.title = s.tr('missingNative'); }
+    return action;
+}
+
+function syncButton(s: Library, id: string, pop: HTMLDialogElement) {
+    const ctx = api(), sameChat = stillSameChat(ctx), name = ctx.name1 ?? '';
+    const command = name && ctx.SlashCommandParser?.commands?.['persona-sync'];
+    const native = document.querySelector<HTMLElement>('#sync_name_button');
+    const ready = () => !selectionPending() && sameChat() && s.form.id === id && (api().name1 ?? '') === name;
+    const apply = () => void s.task(async () => {
+        const active = await current();
+        if (s.abort.signal.aborted || !s.modal.open) return;
+        if (active !== id || !ready()) {
+            s.active = active;
+            s.draw(true);
+            throw new Error('staleAction');
+        }
+        // 1.20.1 在第一次 await 前就改写消息。确认放在上层，核对完立即交接原生命令。
+        if (command) await command.callback({ quiet: 'true' }, '');
+        s.modal.close();
+        if (!command) native?.click(); // 旧宿主由原生按钮自行确认。
+    });
+    const action = button(s.tr('sync'), () => {
+        pop.close();
+        s.guard(() => {
+            if (!ready()) { s.note(s.tr('staleAction'), true); return; }
+            if (command) s.confirm(s.tr('syncConfirm').replace('{{name}}', () => name), s.tr('sync'), apply);
+            else apply();
+        });
+    }, 'swap');
+    if (!command && !native) { action.disabled = true; action.title = s.tr('missingNative'); }
     return action;
 }
 
@@ -41,7 +65,7 @@ export function tools(s: Library) {
     const group = make('div', 'pmx-toolgrid');
     const fromList = button(s.tr('fromLibrary'), () => {
         pop.close();
-        void import('./directory.js').then(m => m.directory(s)).catch(() => s.note(s.tr('failed'), true));
+        void s.openDirectory();
     }, 'mark');
     const classic = button(s.tr('native'), () => { pop.close(); s.leave(s.nativePanel); }, 'mark');
     const fromImage = button(s.tr('newPhoto'), () => { pop.close(); s.pickPhoto(true); }, 'photo');
@@ -74,6 +98,55 @@ export function tools(s: Library) {
     pop.showModal();
 }
 
+function contactList(s: Library, pop: HTMLDialogElement, contacts: ReturnType<typeof links>['contacts'], active: boolean) {
+    const linked = make('div', 'pmx-line pmx-wrap pmx-names');
+    linked.append(make('span', 'pmx-muted', s.tr('contact')));
+    // 酒馆会略过失效连接。按头像文件名或群组 ID 匹配原生按钮，不能靠数组位置配对。
+    const targets = { character: new Map<string, HTMLElement>(), group: new Map<string, HTMLElement>() };
+    if (active) {
+        const ctx = api();
+        for (const el of document.querySelectorAll<HTMLElement>(
+            '#persona_connections_list .avatar.character_select, #persona_connections_list .avatar.group_select',
+        )) {
+            const { chid, grid } = el.dataset;
+            if (grid != null) targets.group.set(grid, el);
+            else if (chid != null) {
+                const avatar = ctx.characters[Number(chid)]?.avatar;
+                if (avatar) targets.character.set(avatar, el);
+            }
+        }
+    }
+    const counts = new Map<string, number>();
+    const key = (name: string) => name.trim().normalize('NFC').toLocaleLowerCase();
+    for (const { name, missing } of contacts) {
+        if (!missing) counts.set(key(name), (counts.get(key(name)) ?? 0) + 1);
+    }
+    for (const { name, type, id, missing } of contacts) {
+        const kind = s.tr(type === 'group' ? 'contactGroup' : 'contactCharacter');
+        const label = missing ? [s.tr('contactMissing'), kind, id].join(' · ')
+            : counts.get(key(name)) === 1 ? name : [name, kind, id].join(' · ');
+        const target = targets[type].get(id);
+        if (missing || !target) {
+            linked.append(make('span', 'pmx-tag', label));
+            continue;
+        }
+        // 放弃草稿的确认框打开期间，也可能发生角色改名或列表重排。
+        const ready = () => {
+            const ctx = api();
+            const valid = type === 'group' ? target.dataset.grid === id && ctx.groups.some(g => g.id === id)
+                : ctx.characters[Number(target.dataset.chid)]?.avatar === id;
+            if (target.isConnected !== false && valid) return true;
+            s.note(s.tr('staleAction'), true);
+            return false;
+        };
+        linked.append(button(label, () => {
+            pop.close();
+            s.leave(() => target.click(), ready);
+        }, undefined, 'pmx-tag'));
+    }
+    return linked;
+}
+
 export function actions(s: Library, id: string) {
     const pop = s.popup(s.tr('actions'), 'pmx-tools');
     const status = links(id);
@@ -89,7 +162,7 @@ export function actions(s: Library, id: string) {
         const photo = s.form.art || artwork(id)
             ? button(s.tr('reframe'), () => { pop.close(); void s.openPhoto(); }, 'crop')
             : button(s.tr('originalPhoto'), () => { pop.close(); s.pickPhoto(); }, 'photo');
-        const sync = nativeButton(s, 'sync', 'swap', pop);
+        const sync = syncButton(s, id, pop);
         if (!status.hasChat && !sync.disabled) {
             sync.disabled = true;
             sync.title = s.tr('syncNeedsChat');
@@ -105,7 +178,7 @@ export function actions(s: Library, id: string) {
     ];
     for (const [key, off, glyph] of lockSet) {
         const locked = status.flags[key];
-        const btn = button(s.tr(locked ? off : key), () => { pop.close(); s.lock(id, key); }, glyph);
+        const btn = button(s.tr(locked ? off : key), () => { pop.close(); s.lock(id, key, status); }, glyph);
         btn.setAttribute('aria-pressed', String(locked));
         btn.disabled = !active || (key === 'character' && !status.hasCharacter) || (key === 'chat' && !status.hasChat);
         if (btn.disabled) btn.title = s.tr(active ? 'noChat' : 'toCurrent');
@@ -114,34 +187,21 @@ export function actions(s: Library, id: string) {
     pop.append(locks);
     if (!active) pop.append(make('p', 'pmx-muted', s.tr('toCurrent')));
     else if (!status.hasChat) pop.append(make('p', 'pmx-muted', s.tr(status.hasCharacter ? 'syncNeedsChat' : 'noChat')));
-    if (status.names.length) {
-        const linked = make('div', 'pmx-line pmx-wrap pmx-names');
-        linked.append(make('span', 'pmx-muted', s.tr('contact')));
-        const nativeLinks = active ? [...document.querySelectorAll<HTMLElement>(
-            '#persona_connections_list .avatar.character_select, #persona_connections_list .avatar.group_select',
-        )] : [];
-        if (nativeLinks.length) {
-            const ctx = api();
-            for (const target of nativeLinks) {
-                const { chid, grid } = target.dataset;
-                const name = chid != null ? ctx.characters[Number(chid)]?.name : ctx.groups.find(g => g.id === grid)?.name;
-                if (name) linked.append(button(name, () => {
-                    pop.close();
-                    s.leave(() => target.click());
-                }, undefined, 'pmx-tag'));
-            }
-        }
-        if (linked.childElementCount === 1) {
-            for (const name of status.names) linked.append(make('span', 'pmx-tag', name));
-        }
-        pop.append(linked);
+    if (status.contacts.length) pop.append(contactList(s, pop, status.contacts, active));
+    if (status.contacts.length && connectionConflicts(id, api().powerUserSettings).length) {
+        pop.append(make('p', 'pmx-warning', s.tr('conflictingLinks')));
     }
     if (active && status.temporary) pop.append(make('p', 'pmx-warning', s.tr('temporary')));
     pop.showModal();
 }
 
-export function bookButton(s: Library) {
-    return nativeButton(s, 'editBook', 'book', undefined, true);
+export function bookButton(s: Library, id: string, world: string) {
+    const el = document.querySelector<HTMLElement>('#persona_lore_button');
+    const action = button(s.tr('editBook'), () => {
+        if (el) void s.openBoundBook(id, world, () => el.click());
+    }, 'book', '', true);
+    if (!el) { action.disabled = true; action.title = s.tr('missingNative'); }
+    return action;
 }
 
 export function editorTools(s: Library, area: HTMLTextAreaElement) {
@@ -157,10 +217,11 @@ export function editorTools(s: Library, area: HTMLTextAreaElement) {
     const compute = button(s.tr('tokens'), () => {
         const text = area.value;
         if (!text) { count.textContent = '0 tokens'; return; }
+        const relevant = () => !s.abort.signal.aborted && s.panel.contains(area) && text === area.value;
         compute.disabled = true;
         void Promise.resolve().then(() => api().getTokenCountAsync(text)).then(value => {
-            if (text === area.value) count.textContent = value.toLocaleString() + ' tokens';
-        }).catch(() => s.note(s.tr('failed'), true)).finally(() => { compute.disabled = false; });
+            if (relevant()) count.textContent = value.toLocaleString() + ' tokens';
+        }).catch(() => { if (relevant()) s.note(s.tr('failed'), true); }).finally(() => { compute.disabled = false; });
     }, undefined, 'pmx-ghost');
     compute.title = s.tr('privacyTokens');
     const expand = button(s.tr('editLong'), () => {

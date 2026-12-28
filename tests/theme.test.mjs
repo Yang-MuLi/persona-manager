@@ -5,6 +5,21 @@ import { readFileSync } from 'node:fs';
 const read = name => readFileSync(new URL('../' + name, import.meta.url), 'utf8');
 const css = read('ui.css').replace(/\/\*[\s\S]*?\*\//g, '');
 
+test('wide and narrow chat composers stay entirely under native control', () => {
+    for (const file of [css, read('dist/main.js')]) {
+        assert.doesNotMatch(file, /leftSendForm|rightSendForm|#send_form|#send_textarea|pmx-quick/);
+    }
+});
+
+test('the editor keeps its only character and token count visible on narrow screens', () => {
+    const rules = Array.from(css.matchAll(/([^{}]+)\{([^{}]*)\}/g));
+    for (const [, selector, values] of rules) {
+        if (selector.includes('.pmx-editor-tools')) assert.doesNotMatch(values, /display:\s*none/);
+    }
+    assert.match(css, /\.pmx-description-head\s*\{[^}]*flex-wrap:\s*wrap/);
+    assert.match(css, /\.pmx-description-head label\s*\{[^}]*flex-basis:\s*auto/);
+});
+
 test('theme colors come from the host, without redefining its variables', () => {
     for (const key of ['BodyColor', 'BlurTintColor', 'BorderColor', 'EmColor',
         'QuoteColor', 'UnderlineColor', 'ShadowColor', 'BlurStrength']) {

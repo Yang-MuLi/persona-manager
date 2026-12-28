@@ -1,15 +1,16 @@
-import { artwork, readArtwork, type Artwork } from './art.js';
+import { artwork, exportArt, readArtwork, sameArt } from './art.js';
 import { button, downloadFile, make } from './dom.js';
-import { api, getItem, list, loadPortrait, readBook, sameNameNumbers, sameProfile, type Item } from './host.js';
+import { api, getItem, list, loadPortrait, portrait, readBook, sameNameNumbers, sameProfile, type Item } from './host.js';
 import { boundedRead, imageBatch } from './jobs.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
 import type { Book } from './lore.js';
-import { fileLabel, type BackupFrame } from './profile.js';
+import { fileLabel } from './profile.js';
 import { PngArchive } from './zip.js';
 
 type Issue = { index: number; name: string; number: string | undefined; title: string; world: string; code: Label; reason?: unknown };
 type Progress = (index: number, total: number, name: string) => void;
+type CheckProgress = (done: number, total: number) => void;
 type Host = ReturnType<typeof api>;
 
 function check(signal: AbortSignal) {
@@ -22,21 +23,62 @@ function source(id: string, host: Host) {
     if (refs && Object.hasOwn(refs, id)) return artwork(id, refs) ?? null;
 }
 
-function sameArt(a: ReturnType<typeof source>, b: ReturnType<typeof source>) {
-    return a === b || !!a && !!b && a.key === b.key && a.format === b.format && a.scaled === b.scaled &&
-        a.width === b.width && a.height === b.height && a.crop.x === b.crop.x && a.crop.y === b.crop.y && a.crop.size === b.crop.size;
+// 版本取自真正打包的那次 GET。只留几个标头，不把头像 Blob 或整份响应挂在复查队列里。
+function avatarVersion(id: string, headers: Headers) {
+    const tag = headers.get('etag'), modified = headers.get('last-modified');
+    if (tag || modified) {
+        const size = headers.has('content-encoding') ? 0 : Number(headers.get('content-length'));
+        return { id, tag, modified, size };
+    }
+}
+type AvatarVersion = NonNullable<ReturnType<typeof avatarVersion>>;
+
+function checkAvatar(before: AvatarVersion, response: Response) {
+    if ([404, 410, 412].includes(response.status)) throw new Error('backupChanged');
+    if (!response.ok) throw new Error('backupCheckFailed');
+    const after = avatarVersion(before.id, response.headers);
+    if (!after) return;
+    // 修改时间只精确到秒。没有可比较的 ETag 时，用未压缩的字节数补查同秒覆盖。
+    const changed = before.tag && after.tag ? before.tag !== after.tag :
+        (before.modified && after.modified && before.modified !== after.modified) ||
+        (before.size > 0 && after.size > 0 && before.size !== after.size);
+    if (changed) throw new Error('backupChanged');
 }
 
-// 封面只是出错时的备选。尺寸或原件不可用时，先说明具体受影响的人设，再由用户决定是否下载。
-function coverFrame(art: Artwork): BackupFrame {
-    const ratio = Math.min(1, 1024 / Math.max(art.width, art.height));
-    const scaled = (n: number) => Math.round(n * ratio);
-    const width = Math.max(1, scaled(art.width)), height = Math.max(1, scaled(art.height));
-    const size = Math.min(width, height, Math.max(1, scaled(art.crop.size)));
-    return { width, height, crop: { size, x: Math.min(width - size, scaled(art.crop.x)), y: Math.min(height - size, scaled(art.crop.y)) } };
+async function verifyAvatars(versions: AvatarVersion[], signal: AbortSignal, progress?: CheckProgress) {
+    const total = versions.length;
+    let next = 0, done = 0;
+    // 只启动固定数量的读取任务。每个请求单独计时，避免大卡册共同消耗一次超时额度。
+    const readers = Array.from({ length: Math.min(4, total) }, () => new AbortController());
+    const stop = () => { for (const reader of readers) reader.abort(); };
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+        progress?.(0, total);
+        await Promise.all(readers.map(async reader => {
+            while (next < total) {
+                check(reader.signal);
+                const version = versions[next++]!;
+                const response = await boundedRead(reader, local => fetch(portrait(version.id), {
+                    method: 'HEAD', cache: 'no-store', mode: 'same-origin', redirect: 'error', signal: local,
+                })).catch(() => {
+                    check(signal);
+                    throw new Error('backupCheckFailed');
+                });
+                check(reader.signal);
+                // 头像接口拒绝 HEAD 时，这条任务就此结束。四条都被拒绝就不再逐张请求。
+                if (response.status === 405 || response.status === 501) return;
+                checkAvatar(version, response);
+                done++;
+                progress?.(done, total);
+            }
+        }));
+    } finally {
+        signal.removeEventListener('abort', stop);
+        stop();
+    }
 }
 
-export async function buildBackup(signal: AbortSignal, progress: Progress) {
+export async function buildBackup(signal: AbortSignal, progress: Progress, checking?: CheckProgress) {
     check(signal);
     // 按下按钮时读全部已保存人设。不能从当前页、搜索结果、收藏或编辑草稿收集。
     const items = list();
@@ -51,6 +93,7 @@ export async function buildBackup(signal: AbortSignal, progress: Progress) {
     }
     const archive = new PngArchive();
     const batch = imageBatch();
+    const versions: AvatarVersion[] = [];
     const issues: Issue[] = [];
     let count = 0;
     // 连续副本常共用图片和世界书。仅缓存上一份，不让整本卡册的原件常驻内存。
@@ -97,36 +140,39 @@ export async function buildBackup(signal: AbortSignal, progress: Progress) {
             const cancel = () => control.abort();
             signal.addEventListener('abort', cancel, { once: true });
             const warnings: Label[] = [];
+            let version: AvatarVersion | undefined;
             try {
                 if (item.invalid) throw new Error('invalidProfile');
                 const result = await boundedRead(control, async local => {
                     check(signal);
                     verify(item);
                     const art = originals.get(id);
-                    let book: Book | undefined;
-                    if (world) {
-                        try {
-                            if (lastBook?.name !== world) lastBook = await readBook(world, local);
-                            book = lastBook;
-                        } catch {
-                            check(local);
-                            warnings.push('backupNoBook');
-                        }
-                    }
+                    // 只并行读取当前卡的书和图，不预读下一张大图。原图、封面和头像共用同一次读书。
+                    let book = lastBook?.name === world ? lastBook : undefined;
+                    let pending = world && !book ? readBook(world, local).catch(() => undefined) : undefined;
                     check(local);
-                    const encode = async (image: Blob, frame?: BackupFrame) => {
-                        const attempt = () => batch.save({
-                            kind: 'save', image, person: user, fullResolution: !!frame,
-                            archive: frame ? { frame } : {}, ...(book ? { book } : {}),
-                        }, local);
-                        try { return await attempt(); }
-                        catch (e) {
-                            // 书和正文合计超限时，至少保住原图和完整人设。下载前会逐项告知。
-                            if (!book || !(e instanceof Error) || e.message !== 'tooMuchText') throw e;
+                    const encode = async (image: Blob, source?: ReturnType<typeof exportArt>) => {
+                        if (pending) {
+                            book = await pending;
+                            pending = undefined;
                             check(local);
-                            book = undefined;
+                            if (book) lastBook = book;
+                            else warnings.unshift('backupNoBook');
+                        }
+                        const attempt = (include?: Book) => batch.save({
+                            kind: 'save', image, person: user, fullResolution: !!source,
+                            archive: source ? { frame: source.frame } : {}, ...(include ? { book: include } : {}),
+                            ...(source && { expectedSize: source.expectedSize }),
+                        }, local);
+                        try { return await attempt(book); }
+                        catch (e) {
+                            // 立绘合并超限时仍优先尝试带书的封面。头像已是最后一张图，去书再试一次。
+                            if (!book || !(e instanceof Error) ||
+                                !(e.message === 'tooMuchText' || (!source && e.message === 'tooLarge'))) throw e;
+                            check(local);
+                            const result = await attempt();
                             warnings.push('backupNoBook');
-                            return attempt();
+                            return result;
                         }
                     };
                     if (art) {
@@ -138,8 +184,7 @@ export async function buildBackup(signal: AbortSignal, progress: Progress) {
                                     lastArt = { key: art.key, format: art.format, image };
                                 }
                                 const image = reduced ? await readArtwork(art, local, true) : lastArt!.image;
-                                const frame = reduced ? coverFrame(art) : { width: art.width, height: art.height, crop: art.crop };
-                                const output = await encode(image, frame);
+                                const output = await encode(image, exportArt(art, reduced));
                                 if (reduced) warnings.push('backupReduced');
                                 return output;
                             } catch (e) {
@@ -150,16 +195,19 @@ export async function buildBackup(signal: AbortSignal, progress: Progress) {
                         }
                     }
                     if (art !== undefined) warnings.push('backupNoArt');
-                    return encode(await loadPortrait(id, local));
+                    return encode(await loadPortrait(id, local, headers => { version = avatarVersion(id, headers); }));
                 });
                 check(signal);
                 verify(item);
                 if (result.crc32 === undefined) throw new Error('workerFail');
                 archive.add(fileLabel(user.name), result.png, result.crc32);
+                if (version) versions.push(version);
                 if (world && !warnings.includes('backupNoBook')) included.add(world);
                 count++;
                 for (const code of warnings) report(code);
             } catch (reason) {
+                // 一张图也没读到时不会走到 encode，及时收回还在等响应的读书请求。
+                control.abort();
                 check(signal);
                 if (reason instanceof Error && ['archiveLimit', 'workerFail', 'backupChanged'].includes(reason.message)) throw reason;
                 report('backupSkipped', reason);
@@ -169,7 +217,15 @@ export async function buildBackup(signal: AbortSignal, progress: Progress) {
         }
         check(signal);
         if (changed) throw new Error('backupChanged');
-        // 处理后面的卡时，先前的人设也可能被改名、换图、绑定或解绑。仅复核内存字段，图片不再读取。
+        if (versions.length) {
+            batch.close();
+            lastArt = undefined;
+            lastBook = undefined;
+            await verifyAvatars(versions, signal, checking);
+            check(signal);
+            if (changed) throw new Error('backupChanged');
+        }
+        // 所有异步读取结束后再复核本页字段，复查头像期间的编辑也要能拦住。
         const current = api();
         for (const item of items) {
             if (item.invalid) continue;
@@ -213,6 +269,10 @@ export async function downloadBackup(s: Library) {
             meter.max = length;
             meter.value = index - 1;
             status.textContent = index + ' / ' + length + ' · ' + name;
+        }, (done, total) => {
+            meter.max = total;
+            meter.value = done;
+            status.textContent = s.tr('backupChecking') + ' · ' + done + ' / ' + total;
         });
         if (!pop.open || control.signal.aborted) return;
         const deliver = () => {

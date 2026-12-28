@@ -15,6 +15,14 @@ const rows = [
 ];
 const matching = chosen => rows.filter(tagMatches(chosen)).map(x => x.id);
 
+test('plain tags still validate invisible characters even when trim removes them', () => {
+    for (const control of ['\t', '\n', '\r', '\ufeff', '\u2028', '\u2029', '\u200e', '\ud800']) {
+        assert.deepEqual(cardExtras(null, [control + 'Sea', '书' + control, ' 角色 ', ' Sea ']),
+            { limited: true, tags: ['角色', 'Sea'] });
+    }
+    assert.deepEqual(cardExtras(null, ['    ', '\u00a0', ' 书 ', 'a,B', 'A,b']), { tags: ['书', 'a,B'] });
+});
+
 test('counts and tag limits treat a supplementary character as one Unicode code point', () => {
     for (const value of ['', '𠮷野', '吉野', '甲🌸𠮷', 'e\u0301', '🌸'.repeat(128000), '\ud800x']) {
         assert.equal(characterCount(value), Array.from(value).length);
@@ -110,4 +118,34 @@ test('plain and fuzzy search both include notes and tags, with no change to the 
     await ids('example');
     assert.deepEqual(keys, ['user.name','user.title','user.body','user.tags','user.notes']);
     assert.equal(user.body, '{{user}} reads a chart.');
+});
+
+test('both search paths match composed and decomposed text without replacing the original row', async t => {
+    const previous = globalThis.window;
+    t.after(() => { if (previous) globalThis.window = previous; else delete globalThis.window; });
+    const raw = 'Cafe\u0301', saved = 'Café';
+    const data = ['name', 'title', 'body', 'notes', 'tags'].map((key, i) => ({
+        id: key, user: { ...emptyProfile(), [key]: key === 'tags' ? [saved] : i % 2 ? saved : raw },
+    }));
+    data.push({ id: 'no accent', user: { ...emptyProfile(), name: 'Cafe' } });
+    const before = structuredClone(data);
+    class Fuse {
+        constructor(items, options) { this.items = items; this.keys = options.keys; }
+        search(text) {
+            const matches = item => this.keys.some(key => [item.user[key.split('.')[1]]].flat().some(
+                value => value?.toLowerCase().includes(text)));
+            return this.items.filter(matches).map(item => ({ item, score: 0 }));
+        }
+    }
+    for (const libs of [{}, { Fuse }]) {
+        globalThis.window = { SillyTavern: { libs } };
+        const search = gallerySearch(data);
+        for (const term of [raw, saved]) {
+            const found = await search.run(term.toLowerCase(), () => true);
+            assert.equal(found.length, 5);
+            found.forEach((row, i) => assert.equal(row, data[i]));
+            assert.equal(found.filter(tagMatches([term]))[0], data[4]);
+        }
+        assert.deepEqual(data, before);
+    }
 });

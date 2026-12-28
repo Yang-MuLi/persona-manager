@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 SLUG = "persona-manager"
-MODULES = "art backup crop directory dom host jobs labels library lore main management png profile tags views worker zip".split()
+MODULES = "art backup connections crop directory dom host jobs labels library lore main management png profile tags views worker zip".split()
 SCRIPT_NAMES = ["dist/" + name + ".js" for name in MODULES]
 INDEX = "locales/index.json"
 MAX_LOCALE_BYTES = 256 * 1024
@@ -101,7 +101,7 @@ COMMON = ["manifest.json", "ui.css", "LICENSE", "README.md", *LOCALES]
 RUNTIME = [*COMMON, *SCRIPT_NAMES]
 SOURCES = ["src/" + name + ".ts" for name in MODULES]
 TESTS = ["tests/" + name + ".mjs" for name in
-         "art.test backup.test card.test demo example fixtures gallery.test host.test labels.test lore.test png.test portrait.test tags.test theme.test zip.test".split()]
+         "art.test backup.test card.test connections.test demo example fixtures gallery.test host.test labels.test lore.test png.test portrait.test tags.test theme.test ui.test zip.test".split()]
 SOURCE = [*COMMON, *SOURCES, *TESTS, ".gitattributes", ".gitignore", "tsconfig.json",
           "tools/package.py", "tools/check-modules.mjs", "tests/package_test.py", "package.json", "package-lock.json"]
 FULL = [*SOURCE, *SCRIPT_NAMES]

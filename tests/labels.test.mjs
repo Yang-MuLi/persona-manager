@@ -34,11 +34,11 @@ function setup(t, extra = [], files = {}, preference) {
     return { writes, requests, ids: () => requests.map(url => url.slice(folder.href.length, -5)) };
 }
 
-test('both bundled packs cover the same labels, including the drawer and quick switch', () => {
+test('both bundled packs cover the same labels, including the drawer and languages', () => {
     assert.deepEqual(Object.keys(english).sort(), Object.keys(chinese).sort());
     for (const id of ['en', 'zh-cn']) {
         assert.ok(read('index').some(row => row.id === id && row.name));
-        for (const key of ['quick', 'brand', 'follow', 'language', 'langFail', 'langTemporary']) {
+        for (const key of ['brand', 'follow', 'language', 'langFail', 'langTemporary']) {
             assert.ok(read(id)[key]?.trim());
         }
     }
@@ -48,10 +48,10 @@ test('first use follows the host, manual selection and auto are local even with 
     const { writes } = setup(t);
     const words = await Translations.open('zh_CN');
     assert.equal(words.choice, 'auto');
-    assert.equal(words.text('quick'), chinese.quick);
+    assert.equal(words.text('language'), chinese.language);
     assert.deepEqual(writes, []);
     await words.choose('en', 'zh-cn', signal);
-    assert.equal(words.text('quick'), english.quick);
+    assert.equal(words.text('language'), english.language);
     const reopened = await Translations.open('zh-cn', 'zh');
     assert.equal(reopened.choice, 'en');
     await reopened.choose('auto', 'zh-cn', signal);

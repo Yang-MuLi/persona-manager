@@ -16,8 +16,9 @@ function words(value: unknown): string[] {
     // 有些编辑器把唯一的关键词直接写成字符串。保留逗号等字符，避免误拆正则。
     if (typeof value === 'string') return value.trim() ? [value] : [];
     if (!Array.isArray(value)) throw new Error('badBook');
+    if (!value.length) return [];
     const result = value.filter((v): v is string => typeof v === 'string');
-    if (value.length && !result.length) throw new Error('badBook');
+    if (!result.length) throw new Error('badBook');
     return result;
 }
 function flag(value: unknown, fallback: boolean) {
@@ -29,22 +30,45 @@ function flag(value: unknown, fallback: boolean) {
 const numberOr = (x: unknown, fallback: number) => typeof x === 'number' && Number.isFinite(x) ? x : fallback;
 const natural = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0;
 
-// 左边为卡片标准扩展名，右边为酒馆保存后的字段。只保留条目匹配及放置选项。
-const options = Object.entries({
-    position: 'position', depth: 'depth', role: 'role', probability: 'probability', useProbability: 'useProbability',
-    scan_depth: 'scanDepth', match_whole_words: 'matchWholeWords', case_sensitive: 'caseSensitive',
-    exclude_recursion: 'excludeRecursion', prevent_recursion: 'preventRecursion', delay_until_recursion: 'delayUntilRecursion',
-    display_index: 'displayIndex', selectiveLogic: 'selectiveLogic', group: 'group', group_weight: 'groupWeight',
-    group_override: 'groupOverride', use_group_scoring: 'useGroupScoring', sticky: 'sticky', cooldown: 'cooldown',
-    delay: 'delay', match_persona_description: 'matchPersonaDescription', match_character_description: 'matchCharacterDescription',
-    match_scenario: 'matchScenario', match_character_personality: 'matchCharacterPersonality',
-    match_character_depth_prompt: 'matchCharacterDepthPrompt', match_creator_notes: 'matchCreatorNotes', outlet_name: 'outletName',
-    vectorized: 'vectorized', ignore_budget: 'ignoreBudget',
-});
-const asBoolean = new Set(['useProbability','match_whole_words','case_sensitive','exclude_recursion','prevent_recursion',
-    'group_override','use_group_scoring','match_persona_description','match_character_description','match_scenario',
-    'match_character_personality','match_character_depth_prompt','match_creator_notes','vectorized','ignore_budget']);
-const upper: Record<string, number> = { position: 7, role: 2, selectiveLogic: 3 };
+const bool = (x: unknown) => typeof x === 'boolean' ? x : undefined;
+const text = (x: unknown) => typeof x === 'string' ? x : undefined;
+const integer = (max = Number.MAX_SAFE_INTEGER) => (x: unknown) => natural(x) && x <= max ? x : undefined;
+const bounded = (max: number) => (x: unknown) =>
+    typeof x === 'number' && Number.isFinite(x) ? Math.max(0, Math.min(max, x)) : undefined;
+const nonnegative = (x: unknown) => typeof x === 'number' && x >= 0 && x <= Number.MAX_SAFE_INTEGER ? x : undefined;
+const recursion = (x: unknown) => bool(x) ?? nonnegative(x);
+
+// /setentryfield 对原值为 null 的选项直接保存字符串。角色和扫描深度仍只允许整数。
+function commandInteger(max = Number.MAX_SAFE_INTEGER) {
+    const read = integer(max);
+    return (x: unknown) => read(typeof x === 'string' && /^\+?\d{1,16}(?:\.0+)?$/.test(x.trim()) ? Number(x) : x);
+}
+// 酒馆按原数值算到期轮次，向下取整会让 1.5 轮的黏性或冷却提前失效。
+function timer(x: unknown) {
+    if (typeof x === 'string' && /^\+?(?:\d{1,16}(?:\.\d*)?|\.\d+)$/.test(x.trim())) x = Number(x);
+    return nonnegative(x);
+}
+// 1.20.1 的扫描器与下拉框都按真值判断，字符串 "false" 也会开启。布尔 false 仍然关闭。
+const commandFlag = (x: unknown) => typeof x === 'string' && /^(true|false|on|off|0|1)$/i.test(x.trim()) ? true : bool(x);
+// Risu 导入器把 activationPercent 同时写进概率值与开关，0 表示跳过抽样。
+const probabilityFlag = (x: unknown) => typeof x === 'number' && x >= 0 && x <= 100 ? x !== 0 : bool(x);
+
+// 每个字段只登记一次卡片名、原生名和校验器，避免每条数据重复判断字段属于哪一类。
+const fields = {
+    position: ['position', integer(7)], depth: ['depth', integer()], role: ['role', commandInteger(2)],
+    probability: ['probability', bounded(100)], useProbability: ['useProbability', probabilityFlag],
+    scan_depth: ['scanDepth', commandInteger()], match_whole_words: ['matchWholeWords', commandFlag],
+    case_sensitive: ['caseSensitive', commandFlag], exclude_recursion: ['excludeRecursion', bool],
+    prevent_recursion: ['preventRecursion', bool], delay_until_recursion: ['delayUntilRecursion', recursion],
+    display_index: ['displayIndex', integer()], selectiveLogic: ['selectiveLogic', integer(3)],
+    group: ['group', text], group_weight: ['groupWeight', bounded(10000)], group_override: ['groupOverride', bool],
+    use_group_scoring: ['useGroupScoring', commandFlag], sticky: ['sticky', timer], cooldown: ['cooldown', timer], delay: ['delay', timer],
+    match_persona_description: ['matchPersonaDescription', bool], match_character_description: ['matchCharacterDescription', bool],
+    match_scenario: ['matchScenario', bool], match_character_personality: ['matchCharacterPersonality', bool],
+    match_character_depth_prompt: ['matchCharacterDepthPrompt', bool], match_creator_notes: ['matchCreatorNotes', bool],
+    outlet_name: ['outletName', text], vectorized: ['vectorized', bool], ignore_budget: ['ignoreBudget', bool],
+} as const;
+const options = Object.entries(fields).map(([field, [local, read]]) => ({ field, local, read }));
 
 function isNativeRow(e: Row, keyed: boolean) {
     if (e.keys == null) return keyed || 'key' in e || 'uid' in e || 'disable' in e;
@@ -62,55 +86,119 @@ function sameWords(old: unknown, current: string[]) {
     return Array.isArray(old) && old.length === current.length && old.every((word, i) => word === current[i]);
 }
 
+// 酒馆编辑关键词时会同步修改 originalData。仅给按字面匹配的原生条目留校验值，
+// 区分主次关键词和分词边界，不把已删除的旧词再存一份。
+function literalKeyHash(keys: string[], secondary: string[]) {
+    const text = JSON.stringify([keys, secondary]);
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+    return hash >>> 0;
+}
+
+type NativeEntry = { characterFilter?: unknown[]; pmxLiteralKeyHash?: number };
+export function prepareNativeEntries(native: Record<string, NativeEntry>, source: Book['entries']) {
+    for (const entry of Object.values(native)) entry.characterFilter ??= [];
+    for (const entry of source) {
+        const target = native[entry.id];
+        if (target && entry.use_regex === false) target.pmxLiteralKeyHash = literalKeyHash(entry.keys, entry.secondary_keys);
+    }
+}
+
+function sameOptions(old: Row, current: Row) {
+    for (const field in current) {
+        if (current[field] !== old[field] && Object.hasOwn(fields, field)) return false;
+    }
+    // 排序只改显示序号，不以缺少 display_index 推断是否换了条目。
+    for (const field in old) {
+        if (field !== 'display_index' && current[field] === undefined && Object.hasOwn(fields, field)) return false;
+    }
+    return true;
+}
+
 function sameEntry(old: Row, current: Row, keys: string[], secondary: string[]) {
     // 1.20.1 的原生模板带 addMemo，转换自卡片的条目还必带 extensions。
-    // 外部直接替换可能留下同 uid 的副本。先排除新建条目，连空白条目也能区分。
     if (Object.hasOwn(current, 'addMemo') && !Object.hasOwn(current, 'extensions')) return false;
-    // 原生编辑器按 uid 同步和删除副本。旧书只有 id，删除后仍会残留旧副本，
-    // 这时仅在正文、备忘和两组关键词都没变时才沿用副本里的额外信息。
+    // 原生编辑器按 uid 同步和删除副本。旧书只有 id，跨书移动和复制可能复用已删编号。
     if (old.uid !== undefined) return old.uid === current.uid;
-    return old.content === current.content && label(old.comment) === label(current.comment) &&
-        sameWords(old.keys, keys) && sameWords(old.secondary_keys, secondary);
+    if (old.content !== current.content || label(old.comment) !== label(current.comment)) return false;
+    if (typeof old.enabled === 'boolean' && old.enabled === current.disable) return false;
+    if (typeof old.constant === 'boolean' && typeof current.constant === 'boolean' && old.constant !== current.constant) return false;
+    if (typeof old.selective === 'boolean' && typeof current.selective === 'boolean' && old.selective !== current.selective) return false;
+    if (typeof old.insertion_order === 'number' && typeof current.order === 'number' && old.insertion_order !== current.order) return false;
+    // 导入副本保留在 extensions，原生编辑另写顶层。复制另一条时，原有字段也可能消失。
+    if (current.extensions != null && !sameOptions(row(old.extensions), row(current.extensions))) return false;
+    return sameWords(old.keys, keys) && sameWords(old.secondary_keys, secondary);
+}
+
+function originalEntries(original: Row, live: Row) {
+    const rows = original.entries;
+    if (!Array.isArray(rows) || rows.length > 5000) return;
+    // 新书由 uid 追踪，不需要再按显示序号推断是否复制。
+    const repeated = new Set<number>();
+    if (rows.some(item => row(item).uid === undefined)) {
+        const seen = new Set<number>();
+        // 新增的副本没有历史资料，不能靠它重复的序号否定仍在的原件。
+        for (const previous of rows) {
+            const id = row(previous).id;
+            if (!natural(id)) continue;
+            const display = row(live[id]).displayIndex;
+            if (!natural(display)) continue;
+            if (seen.has(display)) repeated.add(display);
+            seen.add(display);
+        }
+    }
+    const metadata = new Map<number, Row | undefined>();
+    for (let i = 0; i < rows.length; i++) {
+        const old = row(rows[i]);
+        if (!natural(old.id)) continue;
+        const display = repeated.size ? row(live[old.id]).displayIndex : undefined;
+        const copied = old.uid === undefined && natural(display) && repeated.has(display) &&
+            display !== (row(old.extensions).display_index ?? i);
+        // 同一个编号有多份副本时，无法确认哪一份属于现在的条目。
+        metadata.set(old.id, copied || metadata.has(old.id) ? undefined : old);
+    }
+    return metadata;
 }
 
 function normalizeEntry(e: Row, id: number, native: boolean, original?: Row) {
     if (typeof e.content !== 'string') throw new Error('badBook');
-    const source = native ? e : row(e.extensions);
+    const source = native ? e : e.extensions == null ? null : row(e.extensions);
     const extensions: Record<string, string | number | boolean> = {};
-    for (const [field, local] of options) {
-        const v = source[native ? local : field];
-        if (v == null) continue;
-        if (asBoolean.has(field) || (field === 'delay_until_recursion' && typeof v === 'boolean')) {
-            if (typeof v === 'boolean') extensions[field] = v;
-        } else if (field === 'group' || field === 'outlet_name') {
-            if (typeof v === 'string') extensions[field] = v;
-        } else if (field === 'probability' || field === 'group_weight') {
-            if (typeof v === 'number' && Number.isFinite(v)) {
-                extensions[field] = Math.max(0, Math.min(field === 'probability' ? 100 : 10000, v));
-            }
-        } else if (natural(v) && v <= (upper[field] ?? Number.MAX_SAFE_INTEGER)) extensions[field] = v;
+    if (source) {
+        for (const { field, local, read } of options) {
+            const value = source[native ? local : field];
+            if (value == null) continue;
+            const v = read(value);
+            if (v !== undefined) extensions[field] = v;
+        }
     }
     if (typeof e.case_sensitive === 'boolean') extensions.case_sensitive ??= e.case_sensitive;
     if (natural(e.selectiveLogic) && e.selectiveLogic <= 3) extensions.selectiveLogic ??= e.selectiveLogic;
-    const after = native ? Number(extensions.position ?? 0) > 0 : e.position === 'after_char' || extensions.position === 1;
+    // 原生新建条目默认在前。内嵌书未指定位置时，convertCharacterBook 放在角色定义之后。
+    const after = extensions.position !== undefined ? extensions.position !== 0 : !native && e.position !== 'before_char';
     const keys = words(native ? e.key ?? e.keys : e.keys ?? e.key);
     const secondary_keys = words(native ? e.keysecondary ?? e.secondary_keys : e.secondary_keys ?? e.keysecondary);
-    // 酒馆没有单独的条目名与 priority 控件。只补齐缺少的这两项，其他字段始终取当前值。
+    // 酒馆没有单独的条目名、priority 和正则开关控件。旧正则开关只适用于原来的两组关键词。
     const previous = original && sameEntry(original, e, keys, secondary_keys) ? original : undefined;
     const name = label(Object.hasOwn(e, 'name') ? e.name : previous?.name);
     const priority = Object.hasOwn(e, 'priority') ? e.priority : previous?.priority;
+    // 没有 uid 的旧副本已由 sameEntry 核对过两组关键词。
+    const keepLiteral = previous?.use_regex === false &&
+        (previous.uid === undefined || sameWords(previous.keys, keys) && sameWords(previous.secondary_keys, secondary_keys)) &&
+        (e.pmxLiteralKeyHash === undefined || e.pmxLiteralKeyHash === literalKeyHash(keys, secondary_keys));
+    const regex = typeof e.use_regex === 'boolean' ? e.use_regex : native ? !keepLiteral : undefined;
     return {
         id, keys, secondary_keys,
-        ...(name ? { name } : {}),
-        ...(typeof priority === 'number' && Number.isFinite(priority) ? { priority } : {}),
-        comment: label(e.comment) || label(e.name), content: e.content, constant: e.constant === true,
+        ...(name ? { name } : undefined),
+        ...(typeof priority === 'number' && Number.isFinite(priority) ? { priority } : undefined),
+        comment: label(Object.hasOwn(e, 'comment') ? e.comment : e.name), content: e.content, constant: e.constant === true,
         // 混合格式可能同时提供两个方向相反的开关，任意明确的关闭都要优先。
         enabled: flag(e.enabled, true) && !flag(e.disable, false),
         selective: typeof e.selective === 'boolean' ? e.selective : native,
         insertion_order: numberOr(native ? e.order : e.insertion_order, 100),
         position: after ? 'after_char' : 'before_char',
-        ...(typeof extensions.case_sensitive === 'boolean' ? { case_sensitive: extensions.case_sensitive } : {}),
-        ...(typeof e.use_regex === 'boolean' ? { use_regex: e.use_regex } : native ? { use_regex: true } : {}),
+        ...(typeof extensions.case_sensitive === 'boolean' ? { case_sensitive: extensions.case_sensitive } : undefined),
+        ...(regex !== undefined ? { use_regex: regex } : undefined),
         extensions,
     };
 }
@@ -133,14 +221,7 @@ export function normalizeBook(data: unknown, fallback: string): Book {
     if (items.length > 5000) throw new Error('tooMuchText');
     const name = label(raw.name).trim() || fallback;
     const original = keyed ? row(raw.originalData) : {};
-    const metadata = new Map<number, Row | undefined>();
-    if (Array.isArray(original.entries) && original.entries.length <= 5000) {
-        for (const previous of original.entries) {
-            const old = row(previous);
-            // 同一个编号有多份副本时，无法确认哪一份属于现在的条目。
-            if (natural(old.id)) metadata.set(old.id, metadata.has(old.id) ? undefined : old);
-        }
-    }
+    const metadata = originalEntries(original, row(raw.entries));
     // 酒馆按数字 UID 存储条目。保持有效 ID，重复或非数字的 ID 另行分配，避免后一个覆盖前一个。
     const seen = new Set<number>();
     let free = 0;
@@ -150,7 +231,7 @@ export function normalizeBook(data: unknown, fallback: string): Book {
         const provided = native ? e.uid ?? e.id : e.id ?? e.uid;
         const id = natural(provided) && !seen.has(provided) ? provided : -1;
         if (id !== -1) seen.add(id);
-        return normalizeEntry(e, id, native, native ? metadata.get(id) : undefined);
+        return normalizeEntry(e, id, native, native ? metadata?.get(id) : undefined);
     });
     for (const e of entries) {
         if (e.id !== -1) continue;

@@ -79,8 +79,7 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
     const system = s.tr('systemFilter') + ' · ' + noTags;
     if (optionsPresent) options.classList.add('pmx-has-options');
 
-    const toggle = (entry: Entry | null) => {
-        alert.hidden = true;
+    const toggle = (entry: Entry | null, fromTray = false) => {
         if (entry === null) {
             selected.clear();
             onlyEmpty = !onlyEmpty;
@@ -89,19 +88,29 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
             onlyEmpty = false;
             selected.set(entry.key, entry.name);
         }
-        if (!filter) input.value = '';
+        // 用搜索词找到并移除标签后，应用时不能又把它建回来。腾位置时保留无关的新输入。
+        if (!filter && (!fromTray || entry?.key.includes(tagKey(input.value)))) input.value = '';
+        if (!alert.hidden) alert.hidden = filter || !input.value.trim() || !!typedAdditions();
         renderSelection();
         render(entry?.key ?? null);
     };
 
-    // 键入和翻页只改变候选项，避免每次都重建最多 128 枚已选标签和事件处理器。
+    // 已选项只会移除或追加。其余按钮留在原位，不重复创建图标和事件处理器。
+    const chips = new Map<string | null, HTMLButtonElement>();
     const renderSelection = () => {
         count.textContent = filter ? s.tr('tagAnd') : selected.size + ' / ' + tagsLimit;
-        chosen.replaceChildren();
+        for (const [key, chip] of chips) {
+            if (key === null ? onlyEmpty : selected.has(key)) continue;
+            chip.remove();
+            chips.delete(key);
+        }
         const remove = (name: string, entry: Entry | null) => {
-            const chip = button(name, () => toggle(entry), entry ? undefined : 'noTag', 'pmx-tag-pill pmx-tag-chosen');
+            const key = entry?.key ?? null;
+            if (chips.has(key)) return;
+            const chip = button(name, () => toggle(entry, true), entry ? undefined : 'noTag', 'pmx-tag-pill pmx-tag-chosen');
             chip.setAttribute('aria-label', s.tr('removeTag') + ' · ' + (entry ? name : system));
             chip.append(icon('close'));
+            chips.set(key, chip);
             chosen.append(chip);
         };
         if (onlyEmpty) remove(noTags, null);
@@ -110,12 +119,21 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
     };
 
     let lastInput = '';
+    const buttons = new Map<string | null, HTMLButtonElement>();
     const render = (refocus?: string | null) => {
-        let nextFocus: HTMLButtonElement | undefined;
+        if (typeof refocus === 'string' && input.value === lastInput) {
+            // 此时候选列表没变，只有这一项和「无标签」的选中状态可能变化。
+            const current = buttons.get(refocus);
+            current?.setAttribute('aria-pressed', String(selected.has(refocus)));
+            buttons.get(null)?.setAttribute('aria-pressed', 'false');
+            (current ?? input).focus({ preventScroll: true });
+            return;
+        }
         lastInput = input.value;
         const term = tagKey(lastInput);
         add.disabled = !term;
         const top = options.scrollTop;
+        buttons.clear();
         options.replaceChildren();
         let seen = 0;
         if (filter && (tagKey(noTags).includes(term) || tagKey(s.tr('noTagsAlias')).includes(term))) {
@@ -126,7 +144,7 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
             const tray = make('div', 'pmx-tag-tray');
             tray.append(b);
             options.append(make('div', 'pmx-tag-heading', s.tr('systemFilter')), tray);
-            if (refocus === null) nextFocus = b;
+            buttons.set(null, b);
         }
         const section = (entries: Map<string, Entry>, title: 'knownTags' | 'localTags') => {
             const box = make('div', 'pmx-tag-tray');
@@ -136,7 +154,7 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
                 const b = button(entry.name, () => toggle(entry), undefined, 'pmx-tag-pill');
                 b.setAttribute('aria-pressed', String(selected.has(entry.key)));
                 if (entry.count) b.append(make('small', '', String(entry.count)));
-                if (refocus === entry.key) nextFocus = b;
+                buttons.set(entry.key, b);
                 box.append(b);
             }
             if (box.childElementCount) options.append(make('div', 'pmx-tag-heading', s.tr(title)), box);
@@ -151,16 +169,20 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
         }
         options.hidden = !options.childElementCount;
         options.scrollTop = top;
-        if (refocus !== undefined) (nextFocus ?? input).focus({ preventScroll: true });
+        if (refocus !== undefined) (buttons.get(refocus) ?? input).focus({ preventScroll: true });
     };
 
     // 输入框同时用于搜索和新增。粘贴多项时整批校验，出错就保留输入，方便修正。
-    function addTyped() {
-        if (!input.value.trim()) return true;
+    function typedAdditions() {
         const parsed = cardExtras(null, input.value);
         const incoming = parsed.tags ?? [];
         const additions = incoming.filter(name => !selected.has(tagKey(name)));
-        if (parsed.limited || !incoming.length || selected.size + additions.length > tagsLimit) {
+        if (!parsed.limited && incoming.length && selected.size + additions.length <= tagsLimit) return additions;
+    }
+    function addTyped(closing = false) {
+        if (!input.value.trim()) return true;
+        const additions = typedAdditions();
+        if (!additions) {
             alert.hidden = false;
             return false;
         }
@@ -170,6 +192,7 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
             selected.set(key, known?.name ?? name);
             if (!known) choices.set(key, { key, name, count: 0 });
         }
+        if (closing) return true;
         input.value = '';
         alert.hidden = true;
         visible = 48;
@@ -179,7 +202,7 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
     }
 
     const apply = () => {
-        if (!filter && !addTyped()) return;
+        if (!filter && !addTyped(true)) return;
         const names = Array.from(selected.values());
         pop.close();
         if (filter) {

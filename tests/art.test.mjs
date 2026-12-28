@@ -1,11 +1,38 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { artwork, artUrl, confirmAvatar, linkArtwork, readArtwork, storeWithArtwork } from '../dist/art.js';
+import { artwork, artUrl, avatarMatches, confirmAvatar, linkArtwork, readArtwork, storeWithArtwork } from '../dist/art.js';
 
 const id = 'face.png';
 const base = '/user/images/Persona-Manager/';
 const crop = { x: 2, y: 5, size: 10 };
 const saved = { key: 'ba'.repeat(16), width: 720, height: 1080, format: 'jpg', scaled: true, crop };
+
+// The comparison canvas must read full-resolution, unscaled rows, including the final short strip.
+class ComparisonCanvas {
+    constructor(width, height) {
+        assert.ok(width * height * 4 <= 1024 * 1024);
+        this.width = width;
+        this.height = height;
+    }
+    getContext(kind) {
+        assert.equal(kind, '2d');
+        const { width, height } = this;
+        const data = new Uint8ClampedArray(width * height * 4);
+        return {
+            drawImage(image, x, y, w, h, dx, dy, targetWidth, targetHeight) {
+                assert.deepEqual([x, dx, w, targetWidth, targetHeight], [0, 0, width, width, h]);
+                if (this.globalCompositeOperation === 'copy') data.fill(0);
+                const start = width * dy * 4, length = width * h * 4;
+                if (image.data) data.set(image.data.subarray(y * width * 4, y * width * 4 + length), start);
+                else data.fill(255, start, start + length);
+            },
+            getImageData(x, y, w, h) {
+                assert.deepEqual([x, y, w, h], [0, 0, width, height]);
+                return { data };
+            },
+        };
+    }
+}
 
 function draft(width = 720, height = 1080) {
     return {
@@ -34,6 +61,7 @@ function setup(t, reply) {
         Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
     };
     replace('window', { SillyTavern: { getContext: () => host } });
+    replace('OffscreenCanvas', ComparisonCanvas);
     replace('FileReader', class {
         async readAsDataURL(blob) {
             this.result = 'data:' + blob.type + ';base64,' + Buffer.from(await blob.arrayBuffer()).toString('base64');
@@ -105,16 +133,10 @@ test('a native success ID with a default or stale avatar cannot confirm a photo 
         async decode() {
             this.naturalWidth = wrongSize && this.src.startsWith('/') ? 512 : 250;
             this.naturalHeight = 376;
+            this.data = new Uint8ClampedArray(this.naturalWidth * this.naturalHeight * 4).fill(255);
+            if (changed && this.src.startsWith('/')) this.data[0] = 100;
         }
         removeAttribute(name) { assert.equal(name, 'src'); cleared++; }
-    });
-    replace('OffscreenCanvas', class {
-        getContext() {
-            return {
-                drawImage() {},
-                getImageData: () => ({data: new Uint8ClampedArray([1, 1, 1, 255, changed ? 100 : 2, 1, 1, 255])}),
-            };
-        }
     });
     await confirmAvatar(id, 'blob:local');
     wrongSize = true;
@@ -132,7 +154,7 @@ test('ordinary saves and finished card imports do not use the illustration API',
     assert.equal(artwork(id), undefined);
 });
 
-test('avatar checks reuse a fresh cache and recheck a stale or failed image only once', async t => {
+test('avatar checks bypass the shared cache and retry a stale or failed image only once', async t => {
     const { replace } = setup(t);
     Object.assign(window, { setTimeout });
     const loads = [];
@@ -142,20 +164,93 @@ test('avatar checks reuse a fresh cache and recheck a stale or failed image only
             this.naturalWidth = this.naturalHeight = 16;
             if (this.src.startsWith('blob:')) return;
             loads.push(this.src);
-            if (this.src.includes('?')) return;
+            if (loads.length > 1) return;
             if (mode === 'stale') this.naturalWidth = 512;
             if (mode === 'network') throw new Error('transient');
         }
         removeAttribute() {}
     });
-    replace('OffscreenCanvas', class { getContext() { return null; } });
     for (mode of ['ok', 'stale', 'network']) {
         loads.length = 0;
         await confirmAvatar(id, 'blob:local');
-        assert.equal(loads[0], '/User%20Avatars/face.png');
+        for (const url of loads) assert.match(url, /^\/User%20Avatars\/face\.png\?pmx=[a-f0-9]{32}$/);
         assert.equal(loads.length, mode === 'ok' ? 1 : 2);
-        if (mode !== 'ok') assert.match(loads[1], /^\/User%20Avatars\/face\.png\?/);
+        if (mode !== 'ok') assert.notEqual(loads[0], loads[1]);
     }
+});
+
+test('a small eye-colour edit and a single pixel on the final strip cannot pass as unchanged', async t => {
+    const { replace } = setup(t);
+    Object.assign(window, { setTimeout });
+    let width, height, before, after;
+    replace('Image', class {
+        async decode() {
+            this.naturalWidth = width;
+            this.naturalHeight = height;
+            this.data = this.src.startsWith('blob:') ? after : before;
+        }
+        removeAttribute() {}
+    });
+    for ([width, height] of [[128, 192], [511, 767], [1024, 1024]]) {
+        before = new Uint8ClampedArray(width * height * 4).fill(255);
+        after = before.slice();
+        if (width === 128) {
+            for (let y = 84; y < 108; y++) for (const x of [32, 88]) {
+                for (let i = 0; i < 8; i++) after.set([15, 50, 245], (y * width + x + i) * 4);
+            }
+        } else after[after.length - (width === 511 ? 4 : 1)]--;
+        await assert.rejects(confirmAvatar(id, 'blob:local'), { message: 'avatarPending' });
+        before.set(after);
+        await confirmAvatar(id, 'blob:local');
+    }
+});
+
+test('missing, blocked or incomplete canvas reads never confirm an avatar', async t => {
+    const { replace } = setup(t);
+    Object.assign(window, { setTimeout });
+    replace('Image', class {
+        async decode() { this.naturalWidth = 64; this.naturalHeight = 96; }
+        removeAttribute() {}
+    });
+    for (const mode of ['missing', 'blocked', 'lost', 'short']) {
+        replace('OffscreenCanvas', class {
+            getContext() {
+                if (mode === 'missing') return null;
+                return { drawImage() {}, isContextLost: () => mode === 'lost', getImageData() {
+                    if (mode === 'blocked') throw new Error('read blocked');
+                    return { data: new Uint8ClampedArray(mode === 'short' ? 8 : 64 * 96 * 8) };
+                } };
+            }
+        });
+        await assert.rejects(confirmAvatar(id, 'blob:local'), { message: 'avatarPending' });
+    }
+});
+
+test('canceling the crop comparison releases both images without waiting for the deadline', async t => {
+    const { replace } = setup(t);
+    Object.assign(window, { setTimeout });
+    let opened = 0, closed = 0;
+    replace('Image', class {
+        decode() { opened++; return new Promise(() => {}); }
+        removeAttribute() { closed++; }
+    });
+    const control = new AbortController();
+    const compare = () => avatarMatches(id, 'blob:preview', { signal: control.signal });
+    const first = compare();
+    control.abort();
+    assert.equal(await first, false);
+    assert.deepEqual([opened, closed], [2, 2]);
+    assert.equal(await compare(), false);
+    assert.deepEqual([opened, closed], [2, 2]);
+});
+
+test('reapplying an identical crop can repair a portrait without rewriting artwork settings', async t => {
+    const { calls } = setup(t);
+    linkArtwork(id, saved);
+    linkArtwork(id, structuredClone(saved));
+    assert.equal(calls.length, 1);
+    linkArtwork(id, { ...saved, crop: { ...saved.crop, x: 13 } });
+    assert.equal(calls.length, 2);
 });
 
 test('an unresponsive avatar decode releases both image references at the shared deadline', async t => {
@@ -170,7 +265,9 @@ test('an unresponsive avatar decode releases both image references at the shared
     const pending = confirmAvatar(id, 'blob:local');
     t.mock.timers.tick(10001);
     await assert.rejects(pending, {message:'avatarPending'});
-    assert.deepEqual(removed, ['blob:local', '/User%20Avatars/face.png']);
+    assert.equal(removed.length, 2);
+    assert.equal(removed[0], 'blob:local');
+    assert.match(removed[1], /^\/User%20Avatars\/face\.png\?pmx=/);
 });
 
 test('PNG color metadata stripped by the host does not block a matching imported card', async t => {
@@ -179,22 +276,17 @@ test('PNG color metadata stripped by the host does not block a matching imported
     const card = new Blob(['card'], { type: 'image/png' });
     let closed = 0, rawMatches = true;
     replace('Image', class {
-        async decode() { this.naturalWidth = this.naturalHeight = 16; }
+        async decode() {
+            this.naturalWidth = this.naturalHeight = 16;
+            this.data = new Uint8ClampedArray(16 * 16 * 4).fill(this.src.startsWith('blob:') ? 60 : 120);
+        }
         removeAttribute() {}
     });
     replace('createImageBitmap', async (image, options) => {
         assert.equal(image, card);
         assert.equal(options.colorSpaceConversion, 'none');
-        return { raw: true, width: 16, height: 16, close() { closed++; } };
-    });
-    replace('OffscreenCanvas', class {
-        getContext() {
-            let raw = false;
-            return {
-                drawImage(source, x, y) { if (!y) raw = source.raw; },
-                getImageData: () => ({ data: new Uint8ClampedArray([raw && rawMatches ? 120 : 60, 0, 0, 255, 120, 0, 0, 255]) }),
-            };
-        }
+        const data = new Uint8ClampedArray(16 * 16 * 4).fill(rawMatches ? 120 : 60);
+        return { data, width: 16, height: 16, close() { closed++; } };
     });
     await confirmAvatar(id, 'blob:local', card);
     rawMatches = false;
@@ -262,6 +354,57 @@ test('an unexpected server path is never linked or passed to delete', async t =>
     assert.equal(artwork(id), undefined);
 });
 
+for (const lost of ['original', 'cover']) test('a lost ' + lost + ' upload receipt leaves no orphan and retry stores one pair', async t => {
+    const files = new Map(), reads = [];
+    let interrupt = true, writes = 0;
+    const { calls } = setup(t, (op, path) => {
+        if (op.startsWith(base)) {
+            reads.push(op);
+            return files.has(op) ? new Response(files.get(op)) : new Response(null, { status: 404 });
+        }
+        if (op === 'delete') files.delete(path);
+        if (op === 'upload') {
+            files.set(path, Buffer.from(calls.at(-1).body.image, 'base64'));
+            if (interrupt && path.endsWith('-cover.png') === (lost === 'cover')) {
+                if (lost === 'original') throw new TypeError('Lost HTTP response');
+                return new Response('{"path":');
+            }
+        }
+        return Response.json({ path });
+    });
+    linkArtwork(id, saved);
+    const pending = draft(), write = async () => { writes++; return id; };
+    pending.source.image = new Blob([Buffer.alloc(300000, 8)]);
+    await assert.rejects(storeWithArtwork(pending, write), { message: 'artSaveFail' });
+    assert.equal(writes, 0);
+    assert.equal(files.size, 0);
+    assert.equal(artwork(id), saved);
+    const uploaded = calls.filter(c => c.op === 'upload').map(c => c.path);
+    assert.deepEqual(reads, uploaded.slice(-1));
+    assert.deepEqual(calls.filter(c => c.op === 'delete').map(c => c.path), uploaded);
+    interrupt = false;
+    await storeWithArtwork(pending, write);
+    assert.equal(writes, 1);
+    assert.deepEqual([...files.keys()], [artUrl(artwork(id)), artUrl(artwork(id), true)]);
+});
+
+test('an uncertain upload never deletes a different file, even at the expected path with identical length', async t => {
+    const reads = [];
+    const { calls } = setup(t, op => {
+        if (op === 'upload') throw new TypeError('Interrupted');
+        reads.push(op);
+        const bytes = Buffer.alloc(300000, 9);
+        bytes[bytes.length - 1] = 10;
+        return new Response(bytes);
+    });
+    const pending = draft();
+    pending.source.image = new Blob([Buffer.alloc(300000, 9)]);
+    await assert.rejects(storeWithArtwork(pending, async () => id), { message: 'artSaveFail' });
+    assert.deepEqual(reads, [calls[0].path]);
+    assert.deepEqual(calls.map(c => c.op), ['upload']);
+    assert.equal(artwork(id), undefined);
+});
+
 test('a missing or failed native write unlinks no existing originals and releases only the new files', async t => {
     const { calls } = setup(t);
     linkArtwork(id, saved);
@@ -301,12 +444,11 @@ for (const art of [true, false]) test((art ? 'manual photo' : 'finished card') +
     Object.assign(window, { setTimeout });
     replace('Image', class {
         async decode() {
-            this.naturalWidth = stale && this.src.startsWith('/') ? 512 : 10;
+            this.naturalWidth = this.src === '/img/user-default.png' ? 64 : stale && this.src.startsWith('/') ? 512 : 10;
             this.naturalHeight = 16;
         }
         removeAttribute() {}
     });
-    replace('OffscreenCanvas', class { getContext() { return null; } });
     const app = {
         task(action) { pending = action(); }, items: [], dirty: true, abort: new AbortController(),
         form: { id: null, user: { ...emptyProfile(), name: 'Test profile' }, world: '', preview: 'blob:local',
@@ -328,7 +470,7 @@ for (const art of [true, false]) test((art ? 'manual photo' : 'finished card') +
 });
 
 test('retrying a changed avatar cannot overwrite unrelated edits made before or after the failure', async t => {
-    const { Library } = await import('../dist/library.js');
+    const { Library, draft: edit } = await import('../dist/library.js');
     const { list } = await import('../dist/host.js');
     const { host, replace } = setup(t);
     const live = host.powerUserSettings.persona_descriptions[id] = { title: 'base', description: 'old', lorebook: 'old' };
@@ -353,12 +495,11 @@ test('retrying a changed avatar cannot overwrite unrelated edits made before or 
         }
         removeAttribute() {}
     });
-    replace('OffscreenCanvas', class { getContext() { return null; } });
     const portrait = draft(100, 100);
     portrait.source.saved = saved;
     const app = {
         task(action) { pending = action(); }, items, dirty: true, abort: new AbortController(),
-        form: { id, user: { ...items[0].user, body: 'changed' }, world: 'old', preview: 'blob:local',
+        form: { ...edit(items[0]), user: { ...items[0].user, body: 'changed' }, preview: 'blob:local',
             photo: new Blob(['avatar']), art: portrait, embed: false },
         releasePhoto() {}, draw() {}, tr: s => s, note() {},
     };

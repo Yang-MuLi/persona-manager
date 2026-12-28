@@ -1,16 +1,18 @@
-import { activate, api, bindNewBook, confirmBook, current, duplicate, favoriteIds, forgetFavorite, list, loadPortrait, portrait,
-    preferences, readBook, remove, sameProfile, stillBound, storePerson, toggleLock, validatePerson, type Item, type Lock } from './host.js';
+import { activate, api, avatarExists, bindNewBook, bookTicket, checkBinding, collidesWithName, confirmBook, current, duplicate, favoriteIds, fetchImage, forgetFavorite,
+    getItem, list, loadPortrait, portrait, replaced, type BookTicket, type CopyReceipt, type SaveReceipt,
+    preferences, readBook, remove, sameProfile, stillBound, storePerson, toggleLock, validatePerson, viewPrefs, type Item, type Lock } from './host.js';
 import { button, downloadFile, make } from './dom.js';
-import { artUrl, artwork, confirmAvatar, linkArtwork, prepareSource, readArtwork, storeWithArtwork, type DraftArt } from './art.js';
+import { stillSameChat } from './connections.js';
+import { artUrl, artwork, avatarMatches, confirmAvatar, exportArt, linkArtwork, prepareSource, readArtwork, sameArt, storeWithArtwork, type DraftArt } from './art.js';
 import { boundedRead, work } from './jobs.js';
 import type { Label, Translations } from './labels.js';
-import { normalizeBook, orientBook, uniqueBook, type Book } from './lore.js';
-import { emptyProfile, fileLabel, selectText, turn, type Extract, type Profile } from './profile.js';
+import { normalizeBook, orientBook, type Book } from './lore.js';
+import { emptyProfile, fileLabel, mayRenameCharacter, selectText, turn, type Extract, type Profile } from './profile.js';
 import { drawEditor, drawList, drawToolbar } from './views.js';
 
 export type Draft = {
     id: string | null;
-    base: Pick<Item, 'user' | 'world'>;
+    base: Item;
     user: Profile;
     world: string;
     photo: Blob | null;
@@ -19,16 +21,23 @@ export type Draft = {
     source?: Extract;
     book?: Book;
     pendingWorld?: string;
+    ticket?: BookTicket;
+    retryDefault?: boolean;
+    avatarUnconfirmed?: boolean;
+    firstAfterEmpty?: boolean;
     embed: boolean;
     swap: boolean;
+    swapLocked?: boolean;
     withPersonality: boolean;
     extractedBody?: string;
     fromAvatar?: string;
     notesOpen?: boolean;
 };
 
-function getPageSize() {
-    const n = preferences().perPage ?? Number(api().accountStorage?.getItem('Personas_PerPage'));
+const uncertainImports = new Set<string>();
+
+function getPageSize(pageSize?: number) {
+    const n = pageSize ?? preferences().perPage ?? Number(api().accountStorage?.getItem('Personas_PerPage'));
     return [5,10,25,50,100,250,500,1000].includes(n) ? n : 25;
 }
 
@@ -45,7 +54,7 @@ export function shareProfile(user: Profile, notes: boolean, tags: boolean): Prof
 }
 
 export function draft(item?: Item): Draft {
-    const base = item ?? { user: emptyProfile(), world: '' };
+    const base = item ?? { id: '', user: emptyProfile(), world: '' };
     return {
         id: item?.id ?? null, base, user: copyProfile(base.user),
         world: base.world, photo: null, preview: '',
@@ -54,7 +63,7 @@ export function draft(item?: Item): Draft {
 }
 
 export function draftChanged(f: Draft) {
-    if (f.photo || f.art || f.source || f.book || f.pendingWorld || f.world !== f.base.world) return true;
+    if (f.photo || f.art || f.source || f.book || f.pendingWorld || f.retryDefault || f.world !== f.base.world) return true;
     return !sameProfile(f.user, f.base.user);
 }
 
@@ -96,14 +105,15 @@ export class Library {
     readonly favorite = new Set(favoriteIds());
     readonly tr = (key: Label) => this.words.text(key);
     get language() { return this.words.current; }
-    grid = preferences().grid ?? (api().accountStorage?.getItem('Personas_GridView') !== 'false');
+    private readonly view = viewPrefs();
+    grid = this.view.grid ?? preferences().grid ?? (api().accountStorage?.getItem('Personas_GridView') !== 'false');
     filter = '';
     starred = false;
     // 空数组表示不限标签，null 专门筛出没有标签的人设。
     tagFilter: string[] | null = [];
     page = 0;
-    pageSize = getPageSize();
-    order: 'asc' | 'desc' = api().powerUserSettings.persona_sort_order === 'desc' ? 'desc' : 'asc';
+    pageSize = getPageSize(this.view.perPage);
+    order: 'asc' | 'desc' = this.view.order ?? (api().powerUserSettings.persona_sort_order === 'desc' ? 'desc' : 'asc');
     loading = false;
     dirty = false;
     active = '';
@@ -174,6 +184,7 @@ export class Library {
         if (signal.aborted) return;
         this.form = draft(this.items.find(i => i.id === this.active) ?? this.items[0]);
         this.draw();
+        if (collidesWithName(api().chatMetadata?.persona, this.active)) this.note(this.tr('avatarCollision'), true);
         ready = true;
         if (pending) { drop(pending); pending = undefined; }
         if (matchMedia('(min-width: 721px)').matches) this.panel.querySelector<HTMLInputElement>('input[type=search]')?.focus();
@@ -201,7 +212,7 @@ export class Library {
         finally {
             clearTimeout(show);
             action?.remove();
-            this.reading = undefined;
+            if (this.reading === control) this.reading = undefined;
             this.abort.signal.removeEventListener('abort', cancel);
         }
     }
@@ -351,10 +362,34 @@ export class Library {
         });
     }
 
-    lock(id: string, type: Lock) {
+    openBoundBook(id: string, world: string, open: () => void) {
+        this.guard(() => void this.task(async () => {
+            if (await current() !== id || this.form.id !== id || this.form.world !== world || !stillBound(id, world)) {
+                this.active = await current().catch(() => '');
+                this.draw(true);
+                throw new Error('staleAction');
+            }
+            if (this.abort.signal.aborted) return;
+            this.modal.close();
+            open();
+        }));
+    }
+
+    async openDirectory() {
+        if (this.modal.querySelector('dialog[open]')) return;
+        const chooser = await this.task(() => import('./directory.js'));
+        if (!chooser || this.abort.signal.aborted || this.modal.querySelector('dialog[open]')) return;
+        try { chooser.directory(this); }
+        catch { this.note(this.tr('failed'), true); }
+    }
+
+    lock(id: string, type: Lock, menu: Parameters<typeof toggleLock>[2]) {
         const apply = () => void this.task(async () => {
-            await toggleLock(id, type);
-            this.updateList(true);
+            try { await toggleLock(id, type, menu); }
+            finally {
+                this.active = await current().catch(() => '');
+                if (!this.abort.signal.aborted) this.draw(true);
+            }
         });
         if (type === 'default' || type === 'character') {
             this.confirm(this.tr(type === 'default' ? 'confirmDefault' : 'confirmCharacter'), this.tr('apply'), apply);
@@ -363,12 +398,22 @@ export class Library {
 
     manage(id: string, action: 'copy' | 'remove') {
         if (this.dirty) { this.note(this.tr('saveFirst'), true); return; }
+        if (this.form.id !== id || !this.fresh(this.form.base)) return;
         void this.task(async () => {
             let target: string | undefined;
+            let pendingPhoto: Blob | undefined;
             if (action === 'copy') {
-                target = await duplicate(id);
+                const receipt: CopyReceipt = {};
+                target = await duplicate(id, receipt);
                 linkArtwork(target, artwork(id));
-                this.note(this.tr('savedCopy'));
+                if (receipt.photo) {
+                    const url = URL.createObjectURL(receipt.photo);
+                    try { await confirmAvatar(target, url, receipt.photo); }
+                    catch { pendingPhoto = receipt.photo; }
+                    finally { URL.revokeObjectURL(url); }
+                }
+                if (receipt.lateFailure && !receipt.photo) this.note(this.tr('copyPending'), true);
+                else if (!pendingPhoto) this.note(this.tr('savedCopy'));
             } else {
                 if (!await remove(id)) return;
                 this.favorite.delete(id);
@@ -377,15 +422,22 @@ export class Library {
                 forgetFavorite(id);
             }
             this.items = list();
-            this.active = await current();
+            this.active = await current().catch(() => '');
+            if (action === 'remove' && !this.active && this.items.length) this.note(this.tr('deletedPending'), true);
             target ??= this.active;
             this.filter = '';
             this.starred = false;
             this.tagFilter = [];
             this.page = 0;
             this.form = draft(this.items.find(item => item.id === target) ?? this.items[0]);
+            if (pendingPhoto && this.form.id === target) {
+                this.form.photo = pendingPhoto;
+                this.form.preview = URL.createObjectURL(pendingPhoto);
+                this.dirty = true;
+                this.note(this.tr('avatarPending'), true);
+            }
             this.mobileDetail = true;
-            this.draw();
+            this.draw(false, this.form.id ?? undefined);
         });
     }
 
@@ -421,8 +473,22 @@ export class Library {
         if (this.form.art) URL.revokeObjectURL(this.form.art.url);
     }
 
+    fresh(item?: Item) {
+        const now = item && getItem(item.id);
+        if (item && now && !replaced(item) && now.world === item.world && sameProfile(now.user, item.user)) return true;
+        // 原版覆盖人设时可能复用同一路径。保留正在编辑的草稿，先让用户看到新卡，再接受下一次操作。
+        this.items = list();
+        this.favorite.clear();
+        for (const id of favoriteIds()) this.favorite.add(id);
+        if (!this.dirty) this.form = draft(this.items.find(row => row.id === this.form.id) ?? this.items[0]);
+        this.draw(true);
+        this.note(this.tr('stalePersona'), true);
+        return false;
+    }
+
     select(item?: Item) {
         const go = () => {
+            if (item && !this.fresh(item)) return;
             const hadArt = !!this.form.art;
             this.releasePhoto();
             this.form = draft(item);
@@ -431,13 +497,25 @@ export class Library {
             if (hadArt) this.draw(true);
             else this.updateEditor();
         };
-        if (item && this.form.id === item.id) this.resumeDraft();
+        if (item && this.form.id === item.id) {
+            if (this.dirty || this.fresh(item)) this.resumeDraft();
+        }
         else this.guard(go);
     }
 
     switchTo(item: Item) {
+        const sameChat = stillSameChat();
         this.guard(() => void this.task(async () => {
-            if (item.id !== this.active) await activate(item.id);
+            if (!this.fresh(item)) return;
+            try {
+                const active = await current();
+                if (!sameChat()) throw new Error('staleAction');
+                if (item.id !== active) await activate(item.id, sameChat);
+            } catch (error) {
+                this.active = await current().catch(() => '');
+                if (!this.abort.signal.aborted) this.draw(true);
+                throw error;
+            }
             this.modal.close();
         }));
     }
@@ -499,31 +577,52 @@ export class Library {
     async openPhoto(file?: File, fresh = false) {
         const form = this.form;
         const existing = file ? undefined : artwork(form.id);
-        const data = await this.task(async () => {
-            const prepare = async () => {
-                if (!file && form.art) return form.art.source;
-                const image = file ?? existing;
-                if (!image) throw new Error('artMissing');
-                return this.read(signal => prepareSource(image, signal));
-            };
-            const [source, picker] = await Promise.all([prepare(), import('./crop.js')]);
+        const data = await this.task(() => this.read(async signal => {
+            // 加载失败时不能留下一个独立的图片读取任务，影响下一次导入的取消按钮。
+            const picker = await import('./crop.js');
+            if (signal.aborted) throw new Error('cancel');
+            if (!file && form.art) return { source: form.art.source, picker };
+            const image = file ?? existing;
+            if (!image) throw new Error('artMissing');
+            const source = await prepareSource(image, signal);
             return { source, picker };
-        });
+        }));
         if (!data || this.abort.signal.aborted || this.form !== form) return;
         const { source, picker } = data;
         const url = URL.createObjectURL(source.preview);
+        let preview: string | undefined;
         try {
             const crop = await picker.chooseCrop(this, { url, width: source.width, height: source.height },
                 file ? undefined : form.art?.crop ?? existing?.crop);
             if (!crop || this.abort.signal.aborted || this.form !== form) return;
             await this.task(async () => {
-                const { png } = await this.read(signal => work({ kind: 'crop', image: source.image, crop, nativeFrame: true }, signal));
+                const { png, matches } = await this.read(async signal => {
+                    const { png } = await work({ kind: 'crop', image: source.image, crop, nativeFrame: true }, signal);
+                    if (signal.aborted) throw new Error('cancel');
+                    preview = URL.createObjectURL(png);
+                    // 头像可以在原版单独改掉。只有明确应用旧取景时才回读，不在打开卡册时逐张请求。
+                    const matches = form.id && !form.avatarUnconfirmed && source.saved && existing?.key === source.saved.key &&
+                        crop.x === existing.crop.x && crop.y === existing.crop.y && crop.size === existing.crop.size &&
+                        await avatarMatches(form.id, preview, { signal });
+                    return { png, matches };
+                });
                 if (this.abort.signal.aborted || this.form !== form) return;
+                if (matches) {
+                    if (form.art) {
+                        this.releasePhoto();
+                        delete form.art;
+                        form.photo = null;
+                        form.preview = '';
+                        this.dirty = draftChanged(form);
+                        this.draw(true);
+                    }
+                    return;
+                }
                 this.releasePhoto();
                 if (fresh) this.form = draft();
                 this.form.art = { source, crop, url };
                 this.form.photo = png;
-                this.form.preview = URL.createObjectURL(png);
+                this.form.preview = preview!;
                 this.dirty = true;
                 this.mobileDetail = true;
                 this.draw(true);
@@ -531,6 +630,7 @@ export class Library {
         } catch (e) {
             if (!this.abort.signal.aborted) this.note(this.words.readable(e), true);
         } finally {
+            if (preview && this.form.preview !== preview) URL.revokeObjectURL(preview);
             if (this.form.art?.url !== url) URL.revokeObjectURL(url);
         }
     }
@@ -592,6 +692,9 @@ export class Library {
                 return book;
             });
             if (this.form.source) delete this.form.source.book;
+            delete this.form.pendingWorld;
+            delete this.form.ticket;
+            delete this.form.swapLocked;
             this.form.embed = true;
             this.dirty = true;
             this.mobileDetail = true;
@@ -599,42 +702,71 @@ export class Library {
         });
     }
 
-    suggestedName(names: string[]) {
-        return uniqueBook(this.form.book?.name || this.form.user.name, names);
+    suggestedName(_names: string[]) {
+        return (this.form.ticket ??= bookTicket(this.form.book?.name || this.form.user.name)).name;
     }
 
     save(use: boolean) {
         void this.task(async () => {
             const f = this.form;
             validatePerson(f.user);
-            const base = f.id ? this.items.find(item => item.id === f.id) : undefined;
-            if (f.id && !base) throw new Error('missing');
+            // 刷新卡册只更新列表。判断改过哪些字段要以打开草稿时的版本为准。
+            const base = f.id ? f.base : undefined;
+            if (f.id && base?.id !== f.id) throw new Error('missing');
+            if (f.id && replaced(f.base)) throw new Error('conflict');
+            const first = f.firstAfterEmpty || (!f.id && !Object.keys(api().powerUserSettings.personas).length);
+            const sameChat = use || first ? stillSameChat() : undefined;
             const refreshing = Boolean((f.book && f.embed) || f.pendingWorld);
             let id: string;
             let written: string | undefined;
+            const receipt: SaveReceipt = {};
             try {
                 if (f.book && f.embed) {
                     const incoming = f.swap && f.source?.book === f.book ? orientBook(f.book, turn) : f.book;
+                    const ticket = f.ticket ??= bookTicket(incoming.name);
                     await bindNewBook(incoming, name => {
                         // 写入成功与列表刷新是两步。收到写入确认就记住书名，重试不能再次创建。
                         f.world = f.pendingWorld = name;
+                        if (f.book && f.source?.book === f.book) f.swapLocked = true;
                         f.embed = false;
                         delete f.book;
                         if (f.source) delete f.source.book;
-                    });
-                } else if (f.pendingWorld && f.pendingWorld === f.world) {
-                    await confirmBook(f.world);
+                    }, ticket);
+                } else if (f.pendingWorld && f.pendingWorld === f.world && f.ticket) {
+                    await confirmBook(f.ticket);
                 }
-                delete f.pendingWorld;
                 id = await storeWithArtwork(f.art, async () => {
-                    written = await storePerson(f.id, f.user, f.world, f.photo, base);
-                    if (f.photo) await confirmAvatar(written, f.preview, f.art ? undefined : f.photo);
+                    const missing = f.retryDefault && f.id && !f.photo && !await avatarExists(f.id);
+                    const photo = missing ? await fetchImage('/img/user-default.png', AbortSignal.timeout(10000), 'photoFail') : f.photo;
+                    // 上传大图期间目标书还可能变化。刚导入的新书已由 confirmBook 核验过内容。
+                    if (f.world && f.world !== f.base.world && f.world !== f.pendingWorld) await checkBinding(f.world);
+                    written = await storePerson(f.id, f.user, f.world, photo, base, receipt);
+                    if (missing && !await avatarExists(written)) throw new Error('defaultPending');
+                    if (f.photo) {
+                        const verify = () => confirmAvatar(written!, f.preview, f.art ? undefined : f.photo!);
+                        try { await verify(); }
+                        catch (error) {
+                            if (base || this.abort.signal.aborted) throw error;
+                            // 新建的缩略图刷新断线时，酒馆会把上传成功的图换成默认图。只在确认它是默认图时补传一次。
+                            try { await confirmAvatar(written, '/img/user-default.png'); }
+                            catch { throw error; }
+                            const live = getItem(written);
+                            if (!live || this.abort.signal.aborted || !sameProfile(live.user, { ...f.user, name: f.user.name.trim() })
+                                || live.world !== f.world) throw error;
+                            await storePerson(written, live.user, live.world, f.photo, live, receipt);
+                            await verify();
+                        }
+                    }
                     return written;
                 });
             } catch (e) {
+                written ??= receipt.id;
                 if (written) {
                     // 原生资料已提交，头像待重试。草稿与基线一起刷新，避免重试覆盖其他位置改过的字段。
                     f.id = written;
+                    if (f.photo) f.avatarUnconfirmed = true;
+                    if (first) f.firstAfterEmpty = true;
+                    if (e instanceof Error && e.message === 'defaultPending') f.retryDefault = true;
                     this.items = list();
                     const committed = this.items.find(item => item.id === written);
                     if (committed) {
@@ -656,10 +788,13 @@ export class Library {
             }
             let switched = false;
             try {
-                if (use) {
-                    await activate(id);
-                    switched = true;
-                    this.modal.close();
+                // 删空卡册时酒馆仍保留旧头像，而 persona-get 会把第一张新卡当成当前身份。
+                if (use || (first && Object.keys(api().powerUserSettings.personas).length === 1)) {
+                    await activate(id, sameChat);
+                    if (use) {
+                        switched = true;
+                        this.modal.close();
+                    }
                 }
             } finally {
                 // 成功切换后窗口会直接关闭。切换失败则显示已保存的记录，避免重试新建。
@@ -670,18 +805,27 @@ export class Library {
                     this.draw(!!base, id);
                 }
             }
-            if (!use) this.note(this.tr('saved') + ' · ' + f.user.name);
+            if (!use) {
+                if (receipt.lateFailure) this.note(this.tr('nativeRefreshFailed'), true);
+                else this.note(this.tr('saved') + ' · ' + f.user.name);
+            }
         });
     }
 
     export() {
         const { id, user, world } = this.form;
         if (!id || this.dirty) return;
-        if (this.items.find(item => item.id === id)?.invalid) {
+        const selected = this.form.base;
+        if (selected?.invalid) {
             this.note(this.tr('invalidProfile'), true);
             return;
         }
-        const art = artwork(id);
+        if (!this.fresh(selected)) return;
+        const original = artwork(id);
+        const art = original && { ...original, crop: { ...original.crop } };
+        const verifyArtwork = () => {
+            if (!sameArt(art, artwork(id))) throw new Error('stalePersona');
+        };
         const pop = this.popup(this.tr('dual') + ' · ' + user.name, 'pmx-export');
         const desc = make('div', 'pmx-stack');
         desc.append(make('p', '', this.tr('dualDetail')), make('p', 'pmx-muted', this.tr(art ? 'exportArt' : 'exportHelp')));
@@ -708,18 +852,25 @@ export class Library {
         const notes = include('exportNotes', !!user.notes);
         const tags = include('exportTags', !!user.tags?.length);
         const host = api();
+        if (host.characterCards?.import && mayRenameCharacter(user.name)) {
+            desc.append(make('p', 'pmx-warning', this.tr('characterNameRisk')));
+        }
         let snapshot: Book | undefined;
+        const aiTitle = world && host.characterCards?.import ? bookTicket(world, 'AI').name : '';
         const deliver = (asCharacter: boolean) => {
             if (check.checked && !snapshot) return;
-            const book = check.checked ? snapshot : undefined;
+            const book = check.checked && snapshot ? (asCharacter ? { ...snapshot, name: aiTitle } : snapshot) : undefined;
             const person = shareProfile(user, notes.checked, tags.checked);
             pop.close();
             void this.task(async () => {
+                if (!this.fresh(selected)) return;
+                verifyArtwork();
                 const { png } = await this.read(async signal => {
                     if (book && !stillBound(id, world)) throw new Error('changedBook');
                     const image = art ? await readArtwork(art, signal, cover.checked) : await loadPortrait(id, signal);
                     try {
-                        return await work({ kind: 'save', image, fullResolution: !!art, person, ...(book ? { book } : {}) }, signal);
+                        return await work({ kind: 'save', image, fullResolution: !!art, person,
+                            ...(art && { expectedSize: exportArt(art, cover.checked).expectedSize }), ...(book && { book }) }, signal);
                     } catch (e) {
                         if (art?.scaled && !cover.checked && e instanceof Error && e.message === 'tooLarge') {
                             throw new Error('artExportLarge');
@@ -728,10 +879,16 @@ export class Library {
                     }
                 });
                 if (book && !stillBound(id, world)) throw new Error('changedBook');
+                if (!this.fresh(selected)) return;
+                verifyArtwork();
                 if (asCharacter) {
                     const file = new File([png], fileLabel(user.name), { type: 'image/png' });
                     const result = await host.characterCards?.import([file]).catch(() => undefined);
-                    if (!result?.length) throw new Error('characterFail');
+                    if (!result?.length) {
+                        uncertainImports.add(id);
+                        throw new Error('characterUnknown');
+                    }
+                    uncertainImports.delete(id);
                     this.modal.close();
                     return;
                 }
@@ -740,7 +897,10 @@ export class Library {
             });
         };
         const bar = make('div', 'pmx-line pmx-end pmx-wrap');
-        const local = button(this.tr('toLibrary'), () => deliver(true), 'plus');
+        const local = button(this.tr('toLibrary'), () => {
+            if (uncertainImports.has(id)) this.confirm(this.tr('characterRetry'), this.tr('checkedRetry'), () => deliver(true));
+            else deliver(true);
+        }, 'plus');
         local.title = this.tr('toLibraryInfo');
         const download = button(this.tr('download'), () => deliver(false), 'download', 'pmx-primary');
         if (host.characterCards?.import) bar.append(local);
@@ -791,6 +951,7 @@ export class Library {
                     snapshot = book;
                     const count = book.entries.length;
                     stats.textContent = count + ' ' + this.tr(count === 1 ? 'entry' : 'entries') + ' · ' + this.tr('bookPrivacy');
+                    if (aiTitle) stats.textContent += ' ' + this.tr('aiBook') + ' · ' + aiTitle;
                 }).catch(reason => {
                     if (pending !== run || !pop.open) return;
                     const reasonText = this.tr(reason instanceof Error && reason.message === 'readTimeout' ? 'readTimeout' : 'missingBook');

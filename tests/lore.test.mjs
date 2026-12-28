@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeBook, orientBook, uniqueBook } from '../dist/lore.js';
+import { normalizeBook, orientBook, prepareNativeEntries, uniqueBook } from '../dist/lore.js';
 import { lore, native } from './demo.mjs';
 
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -142,6 +142,229 @@ test('a fresh native blank entry cannot inherit a deleted blank entry with ident
             assert.equal(replacement.name, undefined);
             assert.equal(replacement.priority, undefined);
         }
+    }
+});
+
+test('a native duplicate that reuses an old ID cannot revive metadata from a matching template', () => {
+    for (const text of ['', 'Same text']) {
+        const template = { content: text, comment: '', keys: text ? ['a'] : [], secondary_keys: [] };
+        const originals = [
+            { ...template, id: 0, name: 'Deleted', priority: 712, use_regex: false, enabled: false, extensions: { position: 4 } },
+            { ...template, id: 1, name: 'Public', priority: 30, use_regex: true, enabled: true, extensions: { position: 0 } },
+        ];
+        const live = { uid: 1, key: template.keys, keysecondary: [], content: text, comment: '', addMemo: false,
+            displayIndex: 1, disable: false, position: 0, extensions: { position: 0 } };
+        const input = { originalData: { entries: originals }, entries: { 0: { ...live, uid: 0 }, 1: live } };
+        const [copy, source] = normalizeBook(input, 'Book').entries;
+        assert.equal(copy.name, undefined);
+        assert.equal(copy.priority, undefined);
+        assert.equal(copy.use_regex, true);
+        assert.equal(source.name, 'Public');
+        assert.equal(source.priority, 30);
+    }
+});
+
+test('a moved entry with a reused legacy ID cannot export deleted metadata on conflicting settings', () => {
+    const old = { id: 0, name: 'Deleted', priority: 721, use_regex: false, keys: ['FOCUS'], content: '灯塔',
+        enabled: false, constant: false, selective: true, insertion_order: 15, extensions: { position: 0, scan_depth: 1 } };
+    const live = { uid: 0, key: old.keys, content: old.content, addMemo: false, disable: true, constant: false,
+        selective: true, order: 15, extensions: { ...old.extensions }, displayIndex: 0 };
+    const read = (changes, source = old) => normalizeBook({
+        originalData: { entries: [source] }, entries: { 0: { ...live, ...changes } },
+    }, 'A').entries[0];
+    const keep = e => assert.deepEqual([e.name, e.priority, e.use_regex], ['Deleted', 721, false]);
+    keep(read({ displayIndex: 3 }));
+    keep(read({ order: 240, disable: false, constant: true }, { ...old, uid: 0 }));
+    keep(read({ extensions: { ...live.extensions, plugin_data: { other: 1 } } }));
+    const current = read({ order: 240, name: 'Current', priority: 0, use_regex: false });
+    assert.deepEqual([current.name, current.priority, current.use_regex], ['Current', 0, false]);
+    for (const changes of [
+        { disable: false, constant: true, order: 240 }, { disable: false }, { constant: true }, { order: 240 },
+        { selective: false }, { extensions: {} }, { extensions: { position: 0 } },
+    ]) {
+        const e = read(changes);
+        assert.deepEqual([e.name, e.priority, e.use_regex], [undefined, undefined, true]);
+        assert.equal(e.content, live.content);
+        assert.deepEqual(e.keys, live.key);
+        assert.equal(e.insertion_order, changes.order ?? 15);
+        assert.equal(e.enabled, !(changes.disable ?? true));
+        assert.equal(e.constant, changes.constant ?? false);
+    }
+});
+
+test('an ordinary reorder keeps legacy names while a copied display index can disambiguate identical rows', () => {
+    const originals = ['First', 'Second'].map((name, id) => ({ id, name, keys: [], content: '', extensions: {} }));
+    const display = (first, second) => {
+        const rows = [first, second].map((displayIndex, uid) => ({ uid, displayIndex, key: [], content: '', extensions: {} }));
+        return normalizeBook({ originalData: { entries: originals }, entries: { ...rows } }, 'A').entries.map(e => e.name);
+    };
+    assert.deepEqual(display(1, 0), ['First', 'Second']);
+    assert.deepEqual(display(1, 1), [undefined, 'Second']);
+    originals[1].extensions.display_index = 12;
+    assert.deepEqual(display(12, 12), [undefined, 'Second']);
+});
+
+test('sorting a legacy book before duplicating to a new ID keeps the original metadata', () => {
+    const originals = ['First', 'Second'].map((name, id) => ({
+        id, name, keys: [name], content: name, priority: 404 + id, use_regex: false, extensions: {},
+    }));
+    const live = (uid, name, displayIndex) => ({ uid, displayIndex, content: name, key: [name], extensions: {} });
+    const entries = { 0: live(0, 'First', 2), 1: live(1, 'Second', 1), 2: live(2, 'First', 2) };
+    const [first, second, copy] = normalizeBook({ originalData: { entries: originals }, entries }, 'A').entries;
+    assert.deepEqual([first.name, first.priority, first.use_regex], ['First', 404, false]);
+    assert.equal(second.name, 'Second');
+    assert.equal(copy.name, undefined);
+    assert.equal(copy.priority, undefined);
+});
+
+test('literal V3 keys retain their flag only for an unambiguous entry with both key lists unchanged', () => {
+    const old = { id: 4, uid: 4, keys: ['/garden/'], secondary_keys: ['/tea/'], content: 'old', use_regex: false };
+    const live = { uid: 4, key: ['/garden/'], keysecondary: ['/tea/'], content: 'edited', extensions: {}, addMemo: true };
+    const read = (changes, originals = [old]) => normalizeBook({
+        entries: { 4: { ...live, ...changes } }, originalData: { entries: originals },
+    }, 'A').entries[0];
+    assert.equal(read({}).use_regex, false);
+    assert.equal(read({ use_regex: true }).use_regex, true);
+    assert.equal(read({ key: ['new'], use_regex: false }).use_regex, false);
+    for (const changes of [{ key: ['new'] }, { keysecondary: [] }, { keysecondary: ['other'] }]) {
+        assert.equal(read(changes).use_regex, true);
+    }
+    for (const originals of [[], [old, old], [{ ...old, uid: 5 }], [{ ...old, use_regex: 'false' }]]) {
+        assert.equal(read({}, originals).use_regex, true);
+    }
+    const legacy = { ...old };
+    delete legacy.uid;
+    assert.equal(read({ content: old.content }, [legacy]).use_regex, false);
+    assert.equal(read({}, [legacy]).use_regex, true);
+    const fresh = { ...live };
+    delete fresh.extensions;
+    assert.equal(normalizeBook({ entries: { 4: fresh }, originalData: { entries: [old] } }, 'A').entries[0].use_regex, true);
+});
+
+test('native edits update both keyword copies without carrying a stale literal flag into exports', () => {
+    const book = normalizeBook({ entries: [
+        { id: 9, content: '', name: 'Keep', keys: ['/old/'], secondary_keys: ['tea'], use_regex: false },
+        { id: 2, content: '', keys: ['a'], use_regex: true },
+    ] }, 'Book');
+    const old = { ...book.entries[0], uid: 9 };
+    const row = { uid: 9, content: '', key: old.keys, keysecondary: old.secondary_keys, extensions: {} };
+    const entries = { 9: row, 2: { uid: 2, content: '', key: ['a'] } };
+    prepareNativeEntries(entries, book.entries);
+    assert.deepEqual(entries[2], { uid: 2, content: '', key: ['a'], characterFilter: [] });
+    const original = clone({ entries, originalData: { entries: [old] } });
+    const read = input => normalizeBook(input, 'Book').entries.find(e => e.id === 9);
+    assert.equal(read(original).use_regex, false);
+    assert.doesNotMatch(JSON.stringify(original.originalData), /pmx/);
+    for (const [local, mirror] of [['key', 'keys'], ['keysecondary', 'secondary_keys']]) {
+        const edited = clone(original);
+        edited.entries[9][local] = edited.originalData.entries[0][mirror] = ['/new-[0-9]+/'];
+        const result = read(edited);
+        assert.equal(result.use_regex, true);
+        assert.equal(result.name, 'Keep');
+        assert.doesNotMatch(JSON.stringify(result), /pmx/);
+    }
+});
+
+test('a cleared memo stays empty on reimport while an absent memo can use the entry name', () => {
+    const row = { name: '春季分区', keys: [], content: '' };
+    const book = normalizeBook({ entries: [row, { ...row, comment: '' }, { ...row, comment: '  ' }] }, 'A');
+    assert.deepEqual(book.entries.map(e => e.comment), ['春季分区', '', '  ']);
+    assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+});
+
+test('portable placement defaults to after and uses explicit numeric positions before the text alias', () => {
+    const rows = [
+        {}, { position: 'before_char' }, { position: 'after_char' },
+        { position: 'after_char', extensions: { position: 0 } },
+        { position: 'before_char', extensions: { position: 1 } },
+        { position: 'before_char', extensions: { position: 4 } },
+        { uid: 9, key: [] },
+    ];
+    const book = normalizeBook({ entries: rows.map(data => ({ content: '', ...data })) }, 'A');
+    assert.deepEqual(book.entries.map(e => e.position), [
+        'after_char', 'before_char', 'after_char', 'before_char', 'after_char', 'after_char', 'before_char',
+    ]);
+    assert.deepEqual(book.entries.map(e => e.extensions.position), [undefined, undefined, undefined, 0, 1, 4, undefined]);
+    assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+});
+
+test('nullable command options survive native JSON and character book import with the same scan behavior', () => {
+    const local = { role: '2', scanDepth: '1', sticky: '4', cooldown: '3', delay: '0',
+        caseSensitive: 'true', matchWholeWords: 'true', useGroupScoring: 'true' };
+    const portable = { role: '2', scan_depth: '1', sticky: '4', cooldown: '3', delay: '0',
+        case_sensitive: 'true', match_whole_words: 'true', use_group_scoring: 'true' };
+    const expected = { role: 2, scan_depth: 1, sticky: 4, cooldown: 3, delay: 0,
+        case_sensitive: true, match_whole_words: true, use_group_scoring: true };
+    for (const entries of [{ 0: { uid: 0, key: [], content: '', ...local } }, [{ keys: [], content: '', extensions: portable }]]) {
+        const book = normalizeBook({ entries }, 'A');
+        assert.deepEqual(book.entries[0].extensions, expected);
+        assert.equal(book.entries[0].case_sensitive, true);
+        assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+    }
+    // 1.20.1 uses JS truthiness in both the actual scanner and the select controls.
+    const fields = { role: '1', case_sensitive: 'false', match_whole_words: false, use_group_scoring: '0' };
+    const [item] = normalizeBook({ entries: [{ content: '', extensions: fields }] }, 'A').entries;
+    assert.deepEqual(item.extensions, { role: 1, case_sensitive: true, match_whole_words: false, use_group_scoring: true });
+});
+
+test('command conversion is limited to supported fields and validated primitive values', () => {
+    const fields = {
+        position: '4', depth: '3', role: '3', sticky: '1e3', cooldown: '0x10', delay: '1..5', scan_depth: '9007199254740992',
+        case_sensitive: 'arbitrary', match_whole_words: ['true'], use_group_scoring: {}, group_override: 'true',
+        useProbability: -1, delay_until_recursion: -1.5, automation_id: 'private', unknown: 'private',
+    };
+    const [item] = normalizeBook({ entries: [{ content: '', extensions: fields }] }, 'A').entries;
+    assert.deepEqual(item.extensions, {});
+    assert.equal(item.case_sensitive, undefined);
+});
+
+test('nullable command fields accept on/off and decimal spellings of whole numbers', () => {
+    const native = { caseSensitive: 'on', matchWholeWords: 'off', useGroupScoring: 'ON', scanDepth: '1.0', delay: '+2.00', sticky: '+1' };
+    const fields = { case_sensitive: 'on', match_whole_words: 'off', use_group_scoring: 'ON', scan_depth: '1.0', delay: '+2.00', sticky: '+1' };
+    const expected = { case_sensitive: true, match_whole_words: true, use_group_scoring: true, scan_depth: 1, delay: 2, sticky: 1 };
+    for (const entries of [{ 0: { uid: 0, key: [], content: '', ...native } }, [{ content: '', keys: [], extensions: fields }]]) {
+        const book = normalizeBook({ entries }, 'A');
+        assert.deepEqual(book.entries[0].extensions, expected);
+        assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+    }
+});
+
+test('fractional timing survives numeric inputs and decimal command text without relaxing other fields', () => {
+    for (const [value, expected] of [[0, 0], [0.5, 0.5], [1.5, 1.5], [2, 2], ['1.5', 1.5], [' +2.50 ', 2.5],
+        ['.5', 0.5], ['2.', 2], [-1], [Infinity], [NaN], [true], ['.'], [''], ['-0.5'], ['1e3'], ['0x10'],
+        ['1.5s'], ['9007199254740992'], [9007199254740992], ['1,5'], [{}], [[1.5]]]) {
+        const fields = { sticky: value, cooldown: value, delay: value, role: '1.5', delay_until_recursion: '1.5' };
+        const wanted = expected == null ? {} : { sticky: expected, cooldown: expected, delay: expected };
+        for (const entries of [{ 1: { uid: 1, content: '', key: [], ...fields } }, [{ content: '', extensions: fields }]]) {
+            const book = normalizeBook({ entries }, 'A');
+            assert.deepEqual(book.entries[0].extensions, wanted);
+            assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+        }
+    }
+});
+
+test('numeric Risu probability switches preserve zero without overriding a typed boolean', () => {
+    for (const [value, enabled] of [[0, false], [35, true], [100, true], [true, true], [false, false]]) {
+        const probability = typeof value === 'number' ? value : 0;
+        const entries = { 0: { uid: 0, key: [], content: '', probability, useProbability: value } };
+        const book = normalizeBook({ entries }, 'A');
+        const expected = { probability, useProbability: enabled };
+        assert.deepEqual(book.entries[0].extensions, expected);
+        const portable = { entries: [{ content: '', extensions: { ...expected, useProbability: value } }] };
+        assert.deepEqual(normalizeBook(portable, 'A').entries[0].extensions, expected);
+        assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+    }
+});
+
+test('fractional recursion levels retain their order through a native and portable round trip', () => {
+    const levels = [1.5, 1, 0.5, 0, true, false];
+    const entries = levels.map((delayUntilRecursion, uid) => ({ uid, key: [], content: '', delayUntilRecursion }));
+    const book = normalizeBook({ entries }, 'A');
+    assert.deepEqual(book.entries.map(e => e.extensions.delay_until_recursion), levels);
+    assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+    for (const invalid of [NaN, Infinity, -1, '1.5', {}, [1]]) {
+        const [item] = normalizeBook({ entries: [{ ...entries[0], delayUntilRecursion: invalid }] }, 'A').entries;
+        assert.equal(item.extensions.delay_until_recursion, undefined);
     }
 });
 
