@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { connectedIds, connectionConflicts, reconcileOwners, stillSameChat, unconfirmedSelection, watchConnections } from '../dist/connections.js';
-import { forgetFavorite, remember } from '../dist/host.js';
+import { connectedIds, connectionConflicts, pendingExtras, reconcileOwners, recoverExtras, stillSameChat, unconfirmedSelection, watchConnections } from '../dist/connections.js';
+import { favoriteIds, forgetFavorite, getItem, remember, syncCardInfo } from '../dist/host.js';
+import { artwork, linkArtwork } from '../dist/art.js';
 import { setImmediate as tick } from 'node:timers/promises';
 import { actions, editorTools } from '../dist/management.js';
 import { Library } from '../dist/library.js';
@@ -16,12 +17,13 @@ test('owner cleanup publishes one ordered favorite list, leaving unrelated links
         set favorites(next) { favorites = next; writes++; },
     };
     const ctx = { extensionSettings: { personaManager: prefs }, powerUserSettings: {
-        personas: Object.fromEntries(ids.map(id => [id, 'Profile'])),
-        persona_descriptions: Object.fromEntries(ids.map((id, i) => [id, { pmxIdentity: i % 3 === 1 ? 'first' : 'second' }])),
+        personas: { 'photo.png': 'Other', ...Object.fromEntries(ids.map(id => [id, 'Profile'])) },
+        persona_descriptions: { 'photo.png': {}, ...Object.fromEntries(ids.map((id, i) => [id, { pmxIdentity: i % 3 === 1 ? 'first' : 'second' }])) },
     } };
     reconcileOwners(ctx);
     assert.deepEqual(favorites, [...new Set([ids[7], 'photo.png', ...ids.filter((_, i) => i % 3 === 1)])]);
     assert.equal(writes, 1);
+    assert.equal(pendingExtras(ctx).length, 80);
     reconcileOwners(ctx);
     assert.equal(writes, 1);
     reconcileOwners(ctx, [ids[7]]);
@@ -42,7 +44,7 @@ test('matching active links keeps description order and ignores inherited, missi
         ['third', 'first']);
 });
 
-test('reused native filenames lose unrelated extras only after an identity change', () => {
+test('converted and ordinary filenames preserve legacy data and detach it intact after an identity change', () => {
     const id = reusable, plain = '123-Traveler.png';
     const prefs = { favorites: [id, plain], cardInfo: { [id]: { notes: 'old' } }, illustrations: { [id]: { key: 'old' } } };
     const host = { personas: { [id]: 'N', [plain]: 'N' }, persona_descriptions: { [id]: {}, [plain]: {} } };
@@ -51,15 +53,113 @@ test('reused native filenames lose unrelated extras only after an identity chang
     const token = prefs.owners[id];
     assert.match(token, /^[0-9a-f]{24}$/);
     assert.equal(host.persona_descriptions[id].pmxIdentity, token);
-    assert.deepEqual(host.persona_descriptions[plain], {});
+    const other = prefs.owners[plain];
+    assert.match(other, /^[0-9a-f]{24}$/);
+    assert.equal(host.persona_descriptions[plain].pmxIdentity, other);
+    assert.notEqual(token, other);
     host.persona_descriptions[id] = { ...host.persona_descriptions[id], description: 'ordinary change' };
     reconcileOwners(ctx);
     assert.equal(prefs.cardInfo[id].notes, 'old');
     assert.equal(prefs.owners[id], token);
     host.persona_descriptions[id] = { description: 'new persona' };
     reconcileOwners(ctx);
-    assert.deepEqual(prefs, { favorites: [plain], owners: {}, cardInfo: {}, illustrations: {} });
+    assert.deepEqual(prefs, { favorites: [plain], owners: { [plain]: other }, cardInfo: {}, illustrations: {},
+        unlinked: { [id]: [{ token, favorite: true, cardInfo: { notes: 'old' }, illustration: { key: 'old' } }] } });
 });
+
+const stock = 'user-default.png';
+const picture = { key: 'ab'.repeat(16), format: 'png', scaled: false, width: 8, height: 8, crop: { x: 2, y: 1, size: 5 } };
+const privateInfo = { notes: 'private', tags: ['one'] };
+test('legacy stock data and missing ordinary personas wait for confirmation without losing a byte or starting any save', t => {
+    const { host, state } = setup(t);
+    const settings = host.powerUserSettings;
+    settings.personas[stock] = 'New';
+    settings.persona_descriptions[stock] = {};
+    const prefs = { favorites: [stock, 'gone.png'], cardInfo: { [stock]: privateInfo }, illustrations: { [stock]: picture } };
+    host.extensionSettings = { personaManager: prefs };
+    reconcileOwners(host);
+    reconcileOwners(host);
+    assert.equal(state.saves, 0);
+    assert.deepEqual(settings.persona_descriptions[stock], {});
+    assert.deepEqual(settings.persona_descriptions[B], {});
+    assert.deepEqual(favoriteIds(), []);
+    assert.equal(artwork(stock), undefined);
+    assert.equal(getItem(stock).user.notes, undefined);
+    assert.equal(getItem(stock).user.tags, undefined);
+    syncCardInfo(B, stock);
+    assert.equal(getItem(B).user.notes, undefined);
+    assert.deepEqual(pendingExtras(host), [
+        { id: stock, entry: { favorite: true, cardInfo: privateInfo, illustration: picture } },
+        { id: 'gone.png', entry: { favorite: true } },
+    ]);
+    const original = pendingExtras(host)[0].entry;
+    assert.equal(original.cardInfo, privateInfo);
+    assert.equal(original.illustration, picture);
+    host.extensionSettings.personaManager = structuredClone(prefs);
+    assert.throws(() => recoverExtras(host, stock, original, B), { message: 'staleAction' });
+    const saved = pendingExtras(host)[0].entry;
+    linkArtwork(stock, { ...picture, key: 'cd'.repeat(16) });
+    assert.throws(() => recoverExtras(host, stock, saved, stock), { message: 'extrasOccupied' });
+    assert.equal(artwork(stock).key, 'cd'.repeat(16));
+    recoverExtras(host, stock, saved, B);
+    assert.equal(state.saves, 2);
+    assert.throws(() => recoverExtras(host, stock, saved, B), { message: 'staleAction' });
+    reconcileOwners(host);
+    assert.deepEqual(artwork(B), picture);
+    assert.deepEqual(favoriteIds(), [B]);
+    assert.equal(getItem(B).user.notes, privateInfo.notes);
+    assert.deepEqual(getItem(B).user.tags, privateInfo.tags);
+    assert.equal(getItem(stock).user.notes, undefined);
+    assert.equal(pendingExtras(host).length, 1);
+});
+
+for (const id of [stock, reusable, '1700000000000-Travel.png', '__proto__']) {
+    test('silent replacement, repeated native restore, same-name backups and late reattachment for ' + id, t => {
+        const { host, state } = setup(t);
+        const settings = host.powerUserSettings;
+        settings.personas = { ...settings.personas, [id]: 'Original' };
+        settings.persona_descriptions = { ...settings.persona_descriptions, [id]: { description: 'First' } };
+        host.extensionSettings = { personaManager: {} };
+        remember({ cardInfo: { [id]: privateInfo } }, id);
+        linkArtwork(id, picture);
+        remember({ favorites: [id] }, id);
+        const original = structuredClone(settings.persona_descriptions[id]);
+        assert.match(original.pmxIdentity, /^[0-9a-f]{24}$/);
+        settings.personas[id] = 'Renamed';
+        settings.persona_descriptions[id].description = 'Edited';
+        reconcileOwners(host);
+        assert.equal(getItem(id).user.notes, privateInfo.notes);
+        delete settings.personas[id];
+        delete settings.persona_descriptions[id];
+        reconcileOwners(host);
+        assert.deepEqual(favoriteIds(), []);
+        assert.equal(pendingExtras(host).length, 1);
+        settings.personas = { ...settings.personas, [id]: 'Original' };
+        settings.persona_descriptions = { ...settings.persona_descriptions, [id]: structuredClone(original) };
+        // No created event, no second mount. Reading the favorite list must see the restored owner.
+        assert.deepEqual(favoriteIds(), [id]);
+        assert.deepEqual(artwork(id), picture);
+        assert.equal(getItem(id).user.notes, privateInfo.notes);
+        assert.equal(pendingExtras(host).length, 0);
+        assert.equal(state.saves, 3);
+        settings.persona_descriptions[id] = { description: 'First', pmxIdentity: 'cc'.repeat(12) };
+        syncCardInfo(C, id);
+        assert.equal(getItem(C).user.notes, undefined);
+        assert.deepEqual(favoriteIds(), []);
+        assert.equal(artwork(id), undefined);
+        assert.equal(getItem(id).user.notes, undefined);
+        linkArtwork(id, { ...picture, key: '22'.repeat(16) });
+        settings.persona_descriptions[id] = {};
+        assert.equal(artwork(id), undefined);
+        assert.equal(pendingExtras(host).length, 2);
+        settings.persona_descriptions[id] = structuredClone(original);
+        assert.equal(getItem(id).user.notes, privateInfo.notes);
+        assert.deepEqual(artwork(id), picture);
+        assert.equal(pendingExtras(host).length, 1);
+        assert.equal(Object.getPrototypeOf(host.extensionSettings.personaManager.owners), Object.prototype);
+        assert.equal(Object.prototype.pmxIdentity, undefined);
+    });
+}
 
 test('a last favorite removed and added after recreation belongs to the new persona', t => {
     const { host } = setup(t);

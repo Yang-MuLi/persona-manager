@@ -1,4 +1,4 @@
-import { api, fetchImage, hasItem, portrait, preferences, remember } from './host.js';
+import { api, fetchImage, hasItem, linkedPreferences, portrait, remember } from './host.js';
 import { boundedRead, dataUrl, work } from './jobs.js';
 import type { BackupFrame } from './profile.js';
 import type { Crop, ImageFormat } from './worker.js';
@@ -15,7 +15,7 @@ export type Source = {
 export type DraftArt = { source: Source; crop: Crop; url: string };
 
 // 人设备份属于外部数据。只根据本插件生成的短标识组装地址，绝不把配置中的路径交给浏览器。
-export function artwork(id: string | null, refs: Record<string, Artwork> | null = preferences().illustrations ?? null): Artwork | undefined {
+export function artwork(id: string | null, refs: Record<string, Artwork> | null = id ? linkedPreferences(id).illustrations ?? null : null): Artwork | undefined {
     if (!id || !refs || !Object.hasOwn(refs, id)) return;
     const art = refs[id];
     if (!art || typeof art.key !== 'string' || !/^[a-f0-9]{32}$/.test(art.key)
@@ -116,7 +116,7 @@ async function upload(blob: Blob, path: string, paths: string[]) {
 }
 
 export function linkArtwork(id: string, art?: Artwork) {
-    const previous = preferences().illustrations ?? {};
+    const previous = linkedPreferences(id).illustrations ?? {};
     if (art ? sameArt(artwork(id, previous), art) : !Object.hasOwn(previous, id)) return;
     const next = { ...previous };
     if (art) Object.defineProperty(next, id, { value: art, enumerable: true, writable: true, configurable: true });

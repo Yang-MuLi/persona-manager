@@ -36,7 +36,7 @@ export class PngArchive {
 
     constructor(stamp = new Date()) { this.stamp = dosTime(stamp); }
 
-    add(name: string, file: Blob, crc32: number): void {
+    add(name: string, file: Blob, crc32: number): string {
         if (this.result || this.directory.length >= 0xffff || file?.size >= max32) throw new Error('archiveLimit');
         if (!(file instanceof Blob) || !Number.isSafeInteger(file.size) || file.size <= 0 ||
             !Number.isInteger(crc32) || crc32 < 0 || crc32 > max32) throw new Error('badPng');
@@ -50,7 +50,8 @@ export class PngArchive {
             candidate = stem + ' (' + number++ + ')';
             key = keyOf(candidate);
         }
-        const encoded = utf8.encode(candidate + name.slice(-4));
+        const filename = candidate + name.slice(-4);
+        const encoded = utf8.encode(filename);
         const localLength = 30 + encoded.length, centralLength = 46 + encoded.length;
         const offset = this.offset + localLength + file.size;
         const directoryBytes = this.directoryBytes + centralLength;
@@ -83,6 +84,7 @@ export class PngArchive {
         if (base !== key) this.next.set(base, number);
         this.offset = offset;
         this.directoryBytes = directoryBytes;
+        return filename;
     }
 
     finish(): Blob {

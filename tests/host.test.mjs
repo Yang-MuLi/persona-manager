@@ -912,7 +912,7 @@ test('a confirmed book write survives a failed refresh, retry only refreshes and
     };
     Library.prototype.save.call(app,false);
     await assert.rejects(pending,{message:'bookRefresh'});
-    assert.equal(app.form.pendingWorld, saved[0]);
+    assert.equal(app.form.pendingWorld.name, saved[0]);
     assert.equal(app.form.swapLocked, true);
     assert.equal(app.form.embed,false);
     assert.equal(app.dirty,true);
@@ -920,10 +920,261 @@ test('a confirmed book write survives a failed refresh, retry only refreshes and
     Library.prototype.save.call(app,false);
     await pending;
     assert.equal(saved.length,1);
-    assert.deepEqual(requests.map(x=>x.url),['/api/settings/get','/api/worldinfo/edit','/api/worldinfo/get']);
+    assert.deepEqual(requests.map(x=>x.url),['/api/settings/get','/api/worldinfo/edit','/api/worldinfo/get','/api/worldinfo/get']);
     assert.equal(events.length,1);
     assert.equal(app.form.world,saved[0]);
     assert.equal(app.dirty,false);
+});
+
+test('a second book preview cannot bypass the first write, its content check or its orientation lock', async t => {
+    const { host, state, calls, on } = setup(t);
+    const { Library, draft } = await import('../dist/library.js');
+    const item = list()[0], book = normalizeBook(lore, 'A');
+    const app = {
+        form: { ...draft(item), book, source: { book }, embed: true, swap: true },
+        task(fn) { this.run = fn(); }, read: fn => fn(new AbortController().signal), updateEditor() {},
+        items: [item], abort: new AbortController(), dirty: true, releasePhoto() {}, draw() {}, note() {}, tr: key => key,
+    };
+    let data, writes = 0;
+    state.request = (url, init) => {
+        if (url === '/api/settings/get') return Response.json({ world_names: state.books });
+        if (url === '/api/worldinfo/get') throw new TypeError('interrupted after list');
+        assert.equal(url, '/api/worldinfo/edit');
+        const row = JSON.parse(init.body);
+        writes++;
+        state.books.push(row.name);
+        data = row.data;
+        return Response.json({ ok: true });
+    };
+    on('update', args => {
+        host.powerUserSettings.persona_descriptions[first].lorebook = args.lorebook;
+        return first;
+    });
+    Library.prototype.save.call(app, false);
+    await assert.rejects(app.run, /bookReadback/);
+    const ticket = app.form.pendingWorld;
+    assert.equal(ticket.expected, JSON.stringify(data));
+    Library.prototype.openBook.call(app, new File([JSON.stringify({ ...lore, name: 'B' })], 'B.json'));
+    await app.run;
+    assert.notEqual(Library.prototype.suggestedName.call(app, []), ticket.name);
+    app.form.embed = false;
+    assert.equal(app.form.pendingWorld, ticket);
+    assert.equal(app.form.swapLocked, true);
+    state.request = () => Response.json({ entries: {} });
+    Library.prototype.save.call(app, false);
+    await assert.rejects(app.run, /bookConflict/);
+    assert.equal(calls.filter(x => x.name === 'update').length, 0);
+    assert.equal(app.dirty, true);
+    assert.equal(app.form.swap, true);
+    state.request = () => Response.json(data);
+    Library.prototype.save.call(app, false);
+    await app.run;
+    assert.equal(app.form.world, ticket.name);
+    assert.equal(app.dirty, false);
+    assert.equal(writes, 1);
+});
+
+test('a stuck world list times out independently of the content check', async t => {
+    const { host, requests } = setup(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    host.updateWorldInfoList = () => new Promise(() => {});
+    const rejected = assert.rejects(confirmBook(bookTicket('Atlas')), /bookRefresh/);
+    t.mock.timers.tick(30000);
+    await rejected;
+    assert.equal(requests.length, 0);
+});
+
+test('a pending book must still match after uploads, event listeners and native target lookup', async t => {
+    const { state, calls, on, events } = setup(t);
+    const original = list()[0], stored = { entries: { 1: { content: 'ours' } } };
+    const ticket = { name: 'A', expected: JSON.stringify(stored) };
+    state.books = ['A'];
+    state.request = () => Response.json(stored);
+    await confirmBook(ticket);
+    on('get', () => {
+        stored.entries[1].content = 'external';
+        return first;
+    });
+    await assert.rejects(storePerson(first, original.user, 'A', null, original, {}, ticket), /bookConflict/);
+    state.request = () => { throw new TypeError('offline'); };
+    await assert.rejects(storePerson(null, original.user, 'A', null, undefined, {}, ticket), /bookReadback/);
+    assert.equal(events.length, 1);
+    assert.deepEqual(calls.map(x => x.name), ['get']);
+});
+
+test('both final book reads must leave the avatar target unambiguous, including after a rename', async t => {
+    const { host, state, on, calls } = setup(t);
+    const original = list()[0], stored = { entries: { 1: { content: 'stable' } } };
+    const ticket = { name: 'A', expected: JSON.stringify(stored) };
+    state.books = ['A'];
+    host.eventTypes.PERSONA_RENAMED = 'renamed';
+    host.powerUserSettings.personas[second] = first;
+    on('get', () => state.active);
+    on('update', args => {
+        assert.equal(state.active, first);
+        assert.deepEqual(args, { persona: first, name: 'Renamed' });
+        host.powerUserSettings.personas[first] = args.name;
+        return first;
+    });
+    for (const stage of ['first', 'afterName', 'directory']) {
+        state.active = first;
+        host.powerUserSettings.personas[first] = original.user.name;
+        calls.length = 0;
+        let reads = 0;
+        state.request = url => {
+            if (++reads === (stage === 'afterName' ? 2 : 1)) state.active = second;
+            return Response.json(url === '/api/settings/get' ? { world_names: state.books } : stored);
+        };
+        const user = { ...original.user, name: 'Renamed', body: 'my changes' };
+        await assert.rejects(storePerson(first, user, 'A', null, original, {}, stage === 'directory' ? undefined : ticket),
+            { message: 'avatarCollision' });
+        assert.equal(calls.filter(x => x.name === 'update').length, stage === 'first' ? 0 : 1);
+        assert.equal(host.powerUserSettings.persona_descriptions[second].description, 'Two');
+        assert.equal(host.powerUserSettings.persona_descriptions[second].lorebook, '');
+    }
+});
+
+test('a rename cannot restore a shared edit that another writer just reverted', async t => {
+    const { host, info, on } = setupInfo(t, { [first]: { notes: 'old' } });
+    const details = host.powerUserSettings.persona_descriptions[first];
+    host.eventTypes.PERSONA_RENAMED = 'renamed';
+    for (const key of ['description', 'notes', 'tags']) {
+        host.powerUserSettings.personas[first] = 'Alex';
+        const base = list()[0], user = { ...base.user, name: 'New', title: 'Edited' };
+        const entry = key === 'description' ? details : info()[first];
+        const prior = entry[key], value = key === 'tags' ? ['shared'] : 'shared';
+        entry[key] = value;
+        user[key === 'description' ? 'body' : key] = value;
+        on('update', args => {
+            assert.deepEqual(args, { persona: first, name: 'New' });
+            host.powerUserSettings.personas[first] = args.name;
+            if (prior === undefined) delete entry[key];
+            else entry[key] = prior;
+            return first;
+        });
+        await assert.rejects(storePerson(first, user, base.world, null, base), /conflict/);
+        assert.deepEqual(entry[key], prior);
+        assert.equal(details.title, 'First');
+    }
+});
+
+test('legacy personas with only a name get native defaults on explicit writes and keep their own extras', async t => {
+    const { host } = setupInfo(t);
+    const { reconcileOwners, pendingExtras } = await import('../dist/connections.js');
+    const { favoriteIds } = await import('../dist/host.js');
+    const rows = host.powerUserSettings.persona_descriptions;
+    for (const id of ['user-default.png', 'other.png', 'star.png']) {
+        host.powerUserSettings.personas[id] = 'From JSON';
+        const original = list().find(item => item.id === id);
+        assert(!Object.hasOwn(rows, id));
+        if (id !== 'star.png') {
+            await storePerson(id, { ...original.user, notes: 'mine', tags: ['new'] }, '', null, original);
+        }
+        remember({ favorites: [...favoriteIds(), id] }, id);
+        const { pmxIdentity, ...rest } = rows[id];
+        assert.match(pmxIdentity, /^[a-f0-9]{24}$/);
+        assert.deepEqual(rest, { description: '', title: '', lorebook: '', connections: [], depth: 2, role: 0, position: 0 });
+        reconcileOwners(host);
+        const owner = list().find(item => item.id === id);
+        assert(favoriteIds().includes(id));
+        if (id !== 'star.png') {
+            assert.equal(owner.user.notes, 'mine');
+            assert.deepEqual(owner.user.tags, ['new']);
+        }
+        assert.deepEqual(pendingExtras(host), []);
+    }
+});
+
+test('a late list failure simultaneous with an extras conflict leaves the baseline and local draft intact', async t => {
+    const { host, info, on, calls } = setupInfo(t, { [first]: { notes: 'old', tags: ['old'] } });
+    const { Library, draft } = await import('../dist/library.js');
+    const base = list()[0], watchers = new Set();
+    const app = { form: draft(base), items: [base], dirty: true, task(fn) { this.run = fn(); }, draw() {} };
+    Object.assign(app.form.user, { notes: 'local', tags: ['local'], body: 'edited' });
+    host.eventTypes.PERSONA_UPDATED = 'updated';
+    host.eventSource.on = (_, cb) => watchers.add(cb);
+    host.eventSource.removeListener = (_, cb) => watchers.delete(cb);
+    on('update', args => {
+        host.powerUserSettings.persona_descriptions[first].description = args.description;
+        info()[first].notes = 'external';
+        for (const watch of watchers) watch(first);
+        throw new TypeError('avatar list lost');
+    });
+    for (let retry = 0; retry < 2; retry++) {
+        Library.prototype.save.call(app, false);
+        await assert.rejects(app.run, /conflict/);
+        assert.equal(app.form.base, base);
+        assert.equal(app.form.user.notes, 'local');
+        assert.deepEqual(app.form.user.tags, ['local']);
+        assert.deepEqual(info()[first], { notes: 'external', tags: ['old'] });
+        assert.equal(app.dirty, true);
+        assert.equal(watchers.size, 0);
+    }
+    assert.equal(calls.filter(x => x.name === 'update').length, 1);
+});
+
+test('changes arriving after the update event cannot turn an overwritten note into a success receipt', async t => {
+    const { host, info, on } = setupInfo(t, { [first]: { notes: 'old' } });
+    const watchers = new Set();
+    host.eventTypes.PERSONA_UPDATED = 'updated';
+    host.eventSource.on = (_, cb) => watchers.add(cb);
+    host.eventSource.removeListener = (_, cb) => watchers.delete(cb);
+    for (const fail of [false, true]) {
+        const base = list()[0], receipt = {};
+        const user = { ...base.user, notes: 'our note', body: String(fail) };
+        on('update', args => {
+            host.powerUserSettings.persona_descriptions[first].description = args.description;
+            for (const watch of watchers) watch(first);
+            assert.equal(info()[first].notes, user.notes);
+            info()[first].notes = 'external ' + fail;
+            if (fail) throw new TypeError('list interrupted');
+            return first;
+        });
+        await assert.rejects(storePerson(first, user, base.world, null, base, receipt), /conflict/);
+        assert.deepEqual(receipt, {});
+        assert.equal(watchers.size, 0);
+        assert.equal(info()[first].notes, 'external ' + fail);
+    }
+});
+
+test('rename callbacks cannot silently lose a same-field edit, disjoint edits and a retry still work', async t => {
+    const { host, on, calls } = setup(t);
+    const base = list()[0], details = host.powerUserSettings.persona_descriptions[first];
+    host.eventTypes.PERSONA_RENAMED = 'renamed';
+    on('update', args => {
+        if (args.name) {
+            host.powerUserSettings.personas[first] = args.name;
+            details.description = 'external';
+            details.title = 'other edit';
+        }
+        if (args.description) details.description = args.description;
+        return first;
+    });
+    const user = { ...base.user, name: 'Renamed', body: 'draft' };
+    await assert.rejects(storePerson(first, user, base.world, null, base), /conflict/);
+    assert.equal(details.description, 'external');
+    assert.equal(details.title, 'other edit');
+    assert.equal(host.powerUserSettings.personas[first], 'Renamed');
+    assert.deepEqual(calls.filter(x => x.name === 'update').map(x => x.args), [{ persona: first, name: 'Renamed' }]);
+    details.description = base.user.body;
+    await storePerson(first, user, base.world, null, base);
+    assert.equal(details.description, 'draft');
+    assert.equal(details.title, 'other edit');
+    assert.deepEqual(calls.at(-1).args, { persona: first, description: 'draft' });
+});
+
+test('success uses the current name even when the user only changed a note', async t => {
+    const { host, info } = setupInfo(t);
+    const { Library, draft } = await import('../dist/library.js');
+    const base = list()[0];
+    const app = { form: draft(base), items: [base], dirty: true, abort: new AbortController(), task(fn) { this.run = fn(); },
+        draw() {}, releasePhoto() {}, tr: key => key, note(value) { this.message = value; } };
+    app.form.user.notes = 'our note';
+    host.powerUserSettings.personas[first] = 'Renamed elsewhere';
+    Library.prototype.save.call(app, false);
+    await app.run;
+    assert.equal(app.message, 'saved · Renamed elsewhere');
+    assert.equal(info()[first].notes, 'our note');
 });
 
 test('simultaneous imports get independent names and sharing a local AI copy never reuses the persona book', async t => {

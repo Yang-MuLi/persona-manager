@@ -1,7 +1,8 @@
 import { button, icon, make } from './dom.js';
 import { artwork, artUrl } from './art.js';
-import { api, favoriteIds, hasSameName, portrait, remember, sameNameNumbers, setSort, worlds, type Item } from './host.js';
-import { actions, bookButton, editorTools, stateIcons, tools } from './management.js';
+import { api, favoriteIds, hasSameName, linkedPreferences, portrait, remember, sameNameNumbers, setSort, worlds, type Item } from './host.js';
+import { actions, bookButton, editorTools, reviewExtras, stateIcons, tools } from './management.js';
+import { pendingExtras } from './connections.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
 import type { Book } from './lore.js';
@@ -137,7 +138,7 @@ export function textReader(original = '') {
 
 // 列表中的 46px 小头像才用酒馆的缩略图。网格展示原卡图或独立的等比立绘。
 function coverImage(s: Library, id: string, context: ReturnType<typeof api>, lazy?: IntersectionObserver) {
-    const saved = artwork(id, context.extensionSettings.personaManager?.illustrations ?? null);
+    const saved = artwork(id, linkedPreferences(id, context).illustrations ?? null);
     const native = portrait(id);
     const staged = s.form.id === id ? s.form.art : undefined;
     // 封面缺失时只回退到原生头像，避免滚动卡册时自动解码大幅原件。
@@ -161,15 +162,12 @@ function coverImage(s: Library, id: string, context: ReturnType<typeof api>, laz
 
 function tile(s: Library, item: Item, context: ReturnType<typeof api>, number?: string, lazy?: IntersectionObserver) {
     const { id, user } = item;
-    const active = s.active === id;
     const labels = user.tags?.slice(0, 2).join(' · ') ?? '';
     const subtitle = number ? [number, user.title || item.world || labels].filter(Boolean).join(' · ') : user.title || labels;
     const name = number ? user.name + ' · ' + subtitle : user.name;
     const tile = make('article', 'pmx-tile');
     tile.classList.toggle('is-selected', id === s.form.id);
-    tile.classList.toggle('is-active', active);
-    const select = button(s.tr('cardView') + ' · ' + name + (number && active ? ' · ' + s.tr('active') : ''),
-        () => s.select(item), undefined, 'pmx-tile-body', true);
+    const select = button('', () => s.select(item), undefined, 'pmx-tile-body', true);
     select.classList.remove('pmx-icon');
     select.setAttribute('aria-pressed', String(id === s.form.id));
     const cover = make('div', 'pmx-cover');
@@ -178,8 +176,6 @@ function tile(s: Library, item: Item, context: ReturnType<typeof api>, number?: 
     caption.append(make('strong', '', user.name));
     if (subtitle) caption.append(make('span', '', subtitle));
     select.append(cover, caption);
-    const marks = stateIcons(s, item.id, context);
-    if (marks) cover.append(marks);
     select.title = [user.name, subtitle, user.tags && labels !== subtitle ? user.tags.join(' · ').slice(0, 160) : '',
         user.body.slice(0, 220)].filter(Boolean).join('\n');
     const pin = button('', () => {
@@ -191,7 +187,8 @@ function tile(s: Library, item: Item, context: ReturnType<typeof api>, number?: 
         if (latest.has(id) !== add) {
             if (add) latest.add(id);
             else latest.delete(id);
-            remember({ favorites: [...latest] }, id);
+            try { remember({ favorites: [...latest] }, id); }
+            catch (error) { s.note(s.words.readable(error), true); return; }
         }
         s.favorite.clear();
         for (const key of latest) s.favorite.add(key);
@@ -205,12 +202,25 @@ function tile(s: Library, item: Item, context: ReturnType<typeof api>, number?: 
         pin.setAttribute('aria-pressed', String(on));
     }
     updateStar();
-    const use = button(s.tr(active ? 'active' : 'use') + ' · ' + name, () => s.switchTo(item),
-        active ? 'check' : 'swap', 'pmx-switch', true);
-    use.disabled = active;
+    const use = button('', () => s.switchTo(item), undefined, 'pmx-switch', true);
+    let marks: HTMLElement | null;
+    const updateActive = (ctx: ReturnType<typeof api>) => {
+        const active = s.active === id;
+        tile.classList.toggle('is-active', active);
+        select.setAttribute('aria-label', s.tr('cardView') + ' · ' + name + (number && active ? ' · ' + s.tr('active') : ''));
+        if (active && document.activeElement === use) select.focus({ preventScroll: true });
+        use.disabled = active;
+        use.title = s.tr(active ? 'active' : 'use') + ' · ' + name;
+        use.setAttribute('aria-label', use.title);
+        use.replaceChildren(icon(active ? 'check' : 'swap'));
+        marks?.remove();
+        marks = stateIcons(s, id, ctx);
+        if (marks) cover.append(marks);
+    };
+    updateActive(context);
     const view = button(s.tr('viewArt') + ' · ' + name, () => s.showArtwork(id), 'expand', 'pmx-view-art', true);
     tile.append(select, pin, view, use);
-    return tile;
+    return { root: tile, updateActive };
 }
 
 // 搜索只保留当前筛选的一组索引。长正文按总字数分批，给输入法和滚动让出主线程。
@@ -414,7 +424,7 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
         view.title = s.tr(s.grid ? 'list' : 'grid');
         const context = api();
         covers?.disconnect();
-        for (const [id, card] of visible) {
+        for (const [id, { root: card }] of visible) {
             card.querySelector('.pmx-cover img')?.replaceWith(coverImage(s, id, context, covers));
         }
         view.setAttribute('aria-label', view.title);
@@ -476,7 +486,12 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
     const snapshot = nameOrder.get(s.items);
     const numbers = sameNameNumbers(s.items);
     let matching: ReturnType<typeof gallerySearch> | undefined;
-    const visible = new Map<string, HTMLElement>();
+    const visible = new Map<string, ReturnType<typeof tile>>();
+    const updateActive = (previous: string) => {
+        const ctx = api();
+        visible.get(previous)?.updateActive(ctx);
+        visible.get(s.active)?.updateActive(ctx);
+    };
     let results = items;
     let marked: HTMLElement | undefined;
     let timer = 0, revision = 0, frame = 0;
@@ -489,7 +504,7 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
 
     const select = () => {
         const id = s.form.id;
-        const current = id ? visible.get(id) : undefined;
+        const current = id ? visible.get(id)?.root : undefined;
         if (marked !== current) {
             if (marked) {
                 marked.classList.remove('is-selected');
@@ -541,7 +556,7 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
                 const item = results[cursor]!;
                 const card = tile(s, item, context, numbers.get(item.id), covers);
                 visible.set(item.id, card);
-                fragment.append(card);
+                fragment.append(card.root);
             }
             group.append(fragment);
             select();
@@ -685,7 +700,7 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
             ...(pending && { pending }),
         };
     };
-    return { root: aside, select, dispose, place, restoreScroll, favorite: fav, sort: dir };
+    return { root: aside, select, updateActive, dispose, place, restoreScroll, favorite: fav, sort: dir };
 }
 
 function sourceOptions(s: Library) {
@@ -923,15 +938,28 @@ function bookField(s: Library) {
     select.onchange = () => { f.world = select.value; s.change(); };
     const picker = button(s.tr('localBook'), () => s.pick('.json,application/json', file => s.openBook(file)), 'upload', 'pmx-json');
     row.append(field(s.tr('book'), select, 'pmx-fill'));
-    const original = f.id && f.id === s.active ? s.items.find(item => item.id === f.id)?.world : '';
-    if (original && f.id) {
-        const open = bookButton(s, f.id, original);
-        const updateOpen = () => { open.hidden = f.embed || original !== select.value; };
-        updateOpen();
-        wrap.addEventListener('change', updateOpen);
-        row.append(open);
-    }
-    row.append(picker);
+    const controls = make('div', 'pmx-line');
+    controls.append(picker);
+    row.append(controls);
+    let open: HTMLButtonElement | undefined;
+    let original = '';
+    const updateOpen = () => { if (open) open.hidden = f.embed || original !== select.value; };
+    const updateActive = () => {
+        original = f.id && f.id === s.active ? s.items.find(item => item.id === f.id)?.world ?? '' : '';
+        if (original && f.id) {
+            if (!open) {
+                open = bookButton(s, f.id, original);
+                controls.prepend(open);
+            }
+            updateOpen();
+        } else if (open) {
+            if (document.activeElement === open) picker.focus({ preventScroll: true });
+            open.remove();
+            open = undefined;
+        }
+    };
+    updateActive();
+    wrap.addEventListener('change', updateOpen);
     wrap.append(row);
     if (f.book) {
         const note = make('section', 'pmx-incoming pmx-stack');
@@ -955,7 +983,7 @@ function bookField(s: Library) {
         if (f.book.entries.some(e => e.extensions.vectorized === true)) note.append(make('p', 'pmx-warning', s.tr('vectors')));
         wrap.append(note);
     }
-    return wrap;
+    return { root: wrap, updateActive };
 }
 
 function advanced(s: Library) {
@@ -1026,7 +1054,14 @@ export function drawEditor(s: Library) {
     };
     const outside = make('p', 'pmx-muted pmx-filter-note', s.tr('outsideFilter'));
     outside.setAttribute('role', 'status');
-    scroll.append(outside, identity(s), cardInfo(s));
+    scroll.append(outside, identity(s));
+    if (f.id && pendingExtras(api()).some(row => row.id === f.id)) {
+        const notice = make('div', 'pmx-line pmx-wrap');
+        notice.append(make('p', 'pmx-warning pmx-fill', s.tr('unlinkedExtras')),
+            button(s.tr('reviewExtras'), () => reviewExtras(s), 'note'));
+        scroll.append(notice);
+    }
+    scroll.append(cardInfo(s));
     if (f.source) scroll.append(sourceOptions(s));
     const text = make('div', 'pmx-field pmx-body');
     const textRow = make('div', 'pmx-line pmx-description-head');
@@ -1035,7 +1070,8 @@ export function drawEditor(s: Library) {
     label.htmlFor = area.id;
     textRow.append(label, editorTools(s, area));
     text.append(textRow, area);
-    scroll.append(text, other, bookField(s), advanced(s));
+    const book = bookField(s);
+    scroll.append(text, other, book.root, advanced(s));
     if (f.source || f.book) scroll.append(make('p', 'pmx-muted', s.tr('caution')));
     const bar = make('footer', 'pmx-foot');
     if (f.book) {
@@ -1052,13 +1088,23 @@ export function drawEditor(s: Library) {
         if (s.dirty) out.title = s.tr('saveFirst');
         bar.append(out);
     }
-    const save = button(s.tr(f.id ? 'save' : 'add'), () => s.save(false), undefined, f.id && f.id === s.active ? 'pmx-primary' : '');
+    const save = button(s.tr(f.id ? 'save' : 'add'), () => s.save(false));
     save.dataset.save = '';
     save.disabled = !!f.id && !s.dirty;
     const status = make('span', 'pmx-flex');
-    if (f.id && f.id === s.active) status.append(make('span', 'pmx-active', s.tr('active')));
     bar.append(status, save);
-    if (!f.id || f.id !== s.active) {
+    const updateFooter = () => {
+        const active = !!f.id && f.id === s.active;
+        save.classList.toggle('pmx-primary', active);
+        const previous = bar.querySelector('[data-use]');
+        if (active) {
+            status.replaceChildren(make('span', 'pmx-active', s.tr('active')));
+            if (previous && document.activeElement === previous) (save.disabled ? s.modal : save).focus({ preventScroll: true });
+            previous?.remove();
+            return;
+        }
+        status.replaceChildren();
+        if (previous) return;
         const use = button(s.tr(!f.id || s.dirty ? 'saveUse' : 'use'), () => {
             if (!f.id || s.dirty) s.save(true);
             else {
@@ -1068,7 +1114,8 @@ export function drawEditor(s: Library) {
         }, 'swap', 'pmx-primary');
         use.dataset.use = '';
         bar.append(use);
-    }
+    };
+    updateFooter();
     edit.append(scroll, bar);
-    return edit;
+    return { root: edit, updateActive: () => { book.updateActive(); updateFooter(); } };
 }

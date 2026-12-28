@@ -41,7 +41,8 @@ export async function work(job: Job, signal: AbortSignal): Promise<Output> {
 }
 
 function newThread() {
-    return new Worker(new URL('./worker.js', import.meta.url), { type: 'module', name: 'Persona Manager' });
+    try { return new Worker(new URL('./worker.js', import.meta.url), { type: 'module', name: 'Persona Manager' }); }
+    catch { throw new Error('workerFail'); }
 }
 
 // 批量备份逐张处理，复用同一条线程。超时或失败时彻底回收，晚到的结果不能串到下一张卡。
@@ -50,8 +51,7 @@ export function imageBatch() {
     const close = () => { thread?.terminate(); thread = undefined; };
     const save = async (job: Extract<Job, { kind: 'save' }>, signal: AbortSignal) => {
         if (signal.aborted) throw new Error('cancel');
-        try { thread ??= newThread(); }
-        catch { throw new Error('workerFail'); }
+        thread ??= newThread();
         try { return await background(job, signal, thread); }
         catch (e) { close(); throw e; }
     };

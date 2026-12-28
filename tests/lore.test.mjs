@@ -343,6 +343,37 @@ test('fractional timing survives numeric inputs and decimal command text without
     }
 });
 
+test('only sticky and cooldown retain the truthiness of a validated decimal zero from a command', () => {
+    for (const input of ['0', '0.0', '+0', '.0', '  +000.00  ', 0]) {
+        const value = typeof input === 'string' ? '0' : 0;
+        for (const timer of ['sticky', 'cooldown']) {
+            const fields = { sticky: '1', cooldown: '1', delay: input, [timer]: input };
+            for (const entries of [{ 1: { uid: 1, content: '', key: [], ...fields } }, [{ content: '', extensions: fields }]]) {
+                const book = normalizeBook({ entries }, 'A');
+                assert.deepEqual(book.entries[0].extensions, { sticky: 1, cooldown: 1, delay: 0, [timer]: value });
+                assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+            }
+        }
+    }
+});
+
+test('entry scan depth accepts decimal commands and injection depth stays numeric, without relaxing other options', () => {
+    for (const value of [1.5, 0.5, '1.5', ' +.5 ', NaN, Infinity, -1, '-0.5', '1e3', '0x10', 'x', true, {}, [1.5], 2 ** 53]) {
+        const valid = [1.5, 0.5, '1.5', ' +.5 '].includes(value);
+        const fields = { depth: value, role: '1.5', position: 2.5 };
+        const native = { 1: { uid: 1, content: '', key: [], scanDepth: value, ...fields } };
+        const card = [{ content: '', extensions: { scan_depth: value, ...fields } }];
+        for (const entries of [native, card]) {
+            const book = normalizeBook({ entries, scan_depth: 1.5 }, 'A');
+            const expected = valid ? { scan_depth: Number(value) } : {};
+            if (valid && typeof value === 'number') expected.depth = value;
+            assert.deepEqual(book.entries[0].extensions, expected);
+            assert.equal(book.scan_depth, undefined);
+            assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+        }
+    }
+});
+
 test('numeric Risu probability switches preserve zero without overriding a typed boolean', () => {
     for (const [value, enabled] of [[0, false], [35, true], [100, true], [true, true], [false, false]]) {
         const probability = typeof value === 'number' ? value : 0;

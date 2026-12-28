@@ -110,6 +110,8 @@ test('native copy and delete events transfer references without keeping stale na
     const stop = watchArtwork();
     linkArtwork(id, saved);
     const created = listeners.get('added');
+    // Native creation registers the target before it emits PERSONA_CREATED.
+    host.powerUserSettings.personas['new.png'] = 'Copy';
     await created({ avatarId: 'new.png', duplicatedFromAvatarId: id });
     assert.equal(artwork('new.png'), saved);
     const count = calls.length;
@@ -319,7 +321,8 @@ test('manual originals keep exact bytes, and only large sources get a separate c
 });
 
 test('copy, reframe and unlink are independent and never delete or re-upload a shared original', async t => {
-    const { calls } = setup(t);
+    const { host, calls } = setup(t);
+    host.powerUserSettings.personas['copy.png'] = 'Copy';
     linkArtwork(id, saved);
     linkArtwork('copy.png', artwork(id));
     const edit = draft();

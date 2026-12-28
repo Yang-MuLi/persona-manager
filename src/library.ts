@@ -20,7 +20,8 @@ export type Draft = {
     preview: string;
     source?: Extract;
     book?: Book;
-    pendingWorld?: string;
+    // 已写入的书独立于下一个 JSON 的预览。取消新导入不能丢掉原书的核对信息。
+    pendingWorld?: BookTicket;
     ticket?: BookTicket;
     retryDefault?: boolean;
     avatarUnconfirmed?: boolean;
@@ -121,8 +122,11 @@ export class Library {
     form = draft();
     mobileDetail = false;
     private timer = 0;
+    private failedImport?: 'card' | 'book';
     private reading: AbortController | undefined;
     private gallery?: ReturnType<typeof drawList>;
+    private editor?: ReturnType<typeof drawEditor>;
+    refreshActions?: () => void;
 
     constructor(readonly words: Translations, readonly refreshButtons: () => void, readonly nativePanel: () => void) {}
 
@@ -135,13 +139,19 @@ export class Library {
         // 弹层内的编辑快捷键不能冒泡到聊天的重试、发送或停止按钮。
         this.modal.onkeyup = e => e.stopPropagation();
         guardedDialog(this.modal, () => this.close());
-        this.modal.onclose = () => {
+        const dispose = () => {
+            if (this.modal.open || this.abort.signal.aborted) return;
             this.abort.abort();
             this.gallery?.dispose();
             clearTimeout(this.timer);
             this.releasePhoto();
             this.modal.remove();
         };
+        // 后台页的 close 事件可能晚一帧以上。等 open 属性更新便归还拖放和入口，旧浏览器仍用 close。
+        this.modal.onbeforetoggle = e => {
+            if (e.newState === 'closed') queueMicrotask(dispose);
+        };
+        this.modal.onclose = dispose;
         this.modal.onclick = e => {
             if (e.target === this.modal) {
                 const { x, y, right, bottom } = this.modal.getBoundingClientRect();
@@ -168,7 +178,7 @@ export class Library {
         };
         for (const name of ['dragenter', 'dragover', 'dragleave', 'drop'] as const) {
             window.addEventListener(name, e => {
-                if (!e.dataTransfer?.types.includes('Files')) return;
+                if (!this.modal.open || !e.dataTransfer?.types.includes('Files')) return;
                 e.preventDefault();
                 e.stopImmediatePropagation();
                 if (this.loading || this.modal.querySelector('dialog[open]')) return;
@@ -179,9 +189,33 @@ export class Library {
             }, { capture: true, signal });
         }
         this.items = list();
-        try { this.active = await current(); }
-        catch { this.note(this.tr('hostVersion'), true); }
-        if (signal.aborted) return;
+        // 切聊天时，头像列表可能比卡册晚到。按宿主此刻的身份更新，避免乱序事件或首次查询盖回旧标记。
+        const { eventSource, eventTypes } = api();
+        const changed = eventTypes?.PERSONA_CHANGED;
+        let revision = 0;
+        const refresh = async () => {
+            if (!this.modal.open || signal.aborted) return;
+            const request = ++revision;
+            const valid = () => request === revision && !signal.aborted && this.modal.open;
+            let id: string;
+            try { id = await current(); }
+            catch { if (valid()) this.note(this.tr('hostVersion'), true); return; }
+            if (!valid() || this.active === id) return;
+            const previous = this.active;
+            this.active = id;
+            if (!ready) return;
+            this.gallery?.updateActive(previous);
+            if (this.form.id === previous || this.form.id === id) {
+                this.editor?.updateActive();
+                this.refreshActions?.();
+            }
+        };
+        if (changed && eventSource?.on && eventSource.removeListener) {
+            eventSource.on(changed, refresh);
+            signal.addEventListener('abort', () => eventSource.removeListener(changed, refresh), { once: true });
+        }
+        await refresh();
+        if (signal.aborted || !this.modal.open) return;
         this.form = draft(this.items.find(i => i.id === this.active) ?? this.items[0]);
         this.draw();
         if (collidesWithName(api().chatMetadata?.persona, this.active)) this.note(this.tr('avatarCollision'), true);
@@ -191,6 +225,7 @@ export class Library {
     }
 
     note(message: string, error = false) {
+        delete this.failedImport;
         clearTimeout(this.timer);
         this.alert.textContent = message;
         this.alert.classList.toggle('pmx-bad', error);
@@ -217,17 +252,26 @@ export class Library {
         }
     }
 
-    async task<T>(action: () => Promise<T>): Promise<T | undefined> {
+    async task<T>(action: () => Promise<T>, importing?: 'card' | 'book'): Promise<T | undefined> {
         if (this.loading || this.abort.signal.aborted) return;
         this.loading = true;
         // inert 会让焦点退到页面上，读取期间 Esc 也需要能到达主对话框。
         if (this.panel.contains(document.activeElement)) this.modal.focus({ preventScroll: true });
         this.panel.inert = true;
         this.modal.classList.add('pmx-busy');
-        try { return await action(); }
+        try {
+            const result = await action();
+            if (importing && this.failedImport === importing) {
+                clearTimeout(this.timer);
+                this.alert.hidden = true;
+                delete this.failedImport;
+            }
+            return result;
+        }
         catch (reason) {
             if (!this.abort.signal.aborted && !(reason instanceof Error && reason.message === 'cancel')) {
                 this.note(this.words.readable(reason), true);
+                if (importing) this.failedImport = importing;
             }
         } finally {
             this.loading = false;
@@ -251,7 +295,8 @@ export class Library {
         this.modal.classList.toggle('pmx-detail', this.mobileDetail);
         this.gallery?.dispose();
         this.gallery = drawList(this, place, reveal);
-        this.panel.replaceChildren(drawToolbar(this), this.gallery.root, drawEditor(this));
+        this.editor = drawEditor(this);
+        this.panel.replaceChildren(drawToolbar(this), this.gallery.root, this.editor.root);
         this.restoreFocus();
     }
 
@@ -282,7 +327,8 @@ export class Library {
     updateEditor() {
         this.modal.classList.toggle('pmx-detail', this.mobileDetail);
         this.gallery?.select();
-        this.panel.querySelector('.pmx-editor')?.replaceWith(drawEditor(this));
+        this.editor = drawEditor(this);
+        this.panel.querySelector('.pmx-editor')?.replaceWith(this.editor.root);
         this.restoreFocus();
     }
 
@@ -406,12 +452,14 @@ export class Library {
                 const receipt: CopyReceipt = {};
                 target = await duplicate(id, receipt);
                 linkArtwork(target, artwork(id));
+                if (this.abort.signal.aborted) return;
                 if (receipt.photo) {
                     const url = URL.createObjectURL(receipt.photo);
                     try { await confirmAvatar(target, url, receipt.photo); }
                     catch { pendingPhoto = receipt.photo; }
                     finally { URL.revokeObjectURL(url); }
                 }
+                if (this.abort.signal.aborted) return;
                 if (receipt.lateFailure && !receipt.photo) this.note(this.tr('copyPending'), true);
                 else if (!pendingPhoto) this.note(this.tr('savedCopy'));
             } else {
@@ -423,6 +471,7 @@ export class Library {
             }
             this.items = list();
             this.active = await current().catch(() => '');
+            if (this.abort.signal.aborted) return;
             if (action === 'remove' && !this.active && this.items.length) this.note(this.tr('deletedPending'), true);
             target ??= this.active;
             this.filter = '';
@@ -475,15 +524,20 @@ export class Library {
 
     fresh(item?: Item) {
         const now = item && getItem(item.id);
-        if (item && now && !replaced(item) && now.world === item.world && sameProfile(now.user, item.user)) return true;
+        if (item && now && !replaced(item) && now.invalid === item.invalid &&
+            now.world === item.world && sameProfile(now.user, item.user)) return true;
         // 原版覆盖人设时可能复用同一路径。保留正在编辑的草稿，先让用户看到新卡，再接受下一次操作。
+        this.refreshSaved();
+        this.note(this.tr('stalePersona'), true);
+        return false;
+    }
+
+    refreshSaved() {
         this.items = list();
         this.favorite.clear();
         for (const id of favoriteIds()) this.favorite.add(id);
         if (!this.dirty) this.form = draft(this.items.find(row => row.id === this.form.id) ?? this.items[0]);
         this.draw(true);
-        this.note(this.tr('stalePersona'), true);
-        return false;
     }
 
     select(item?: Item) {
@@ -564,7 +618,7 @@ export class Library {
             this.mobileDetail = true;
             if (hadArt || this.form.art) this.draw(true);
             else this.updateEditor();
-        }));
+        }, 'card'));
     }
 
     pickPhoto(fresh = false) {
@@ -692,14 +746,12 @@ export class Library {
                 return book;
             });
             if (this.form.source) delete this.form.source.book;
-            delete this.form.pendingWorld;
             delete this.form.ticket;
-            delete this.form.swapLocked;
             this.form.embed = true;
             this.dirty = true;
             this.mobileDetail = true;
             this.updateEditor();
-        });
+        }, 'book');
     }
 
     suggestedName(_names: string[]) {
@@ -726,21 +778,23 @@ export class Library {
                     const ticket = f.ticket ??= bookTicket(incoming.name);
                     await bindNewBook(incoming, name => {
                         // 写入成功与列表刷新是两步。收到写入确认就记住书名，重试不能再次创建。
-                        f.world = f.pendingWorld = name;
+                        f.world = name;
+                        f.pendingWorld = ticket;
+                        delete f.ticket;
                         if (f.book && f.source?.book === f.book) f.swapLocked = true;
                         f.embed = false;
                         delete f.book;
                         if (f.source) delete f.source.book;
                     }, ticket);
-                } else if (f.pendingWorld && f.pendingWorld === f.world && f.ticket) {
-                    await confirmBook(f.ticket);
+                } else if (f.pendingWorld?.name === f.world) {
+                    await confirmBook(f.pendingWorld);
                 }
                 id = await storeWithArtwork(f.art, async () => {
                     const missing = f.retryDefault && f.id && !f.photo && !await avatarExists(f.id);
                     const photo = missing ? await fetchImage('/img/user-default.png', AbortSignal.timeout(10000), 'photoFail') : f.photo;
-                    // 上传大图期间目标书还可能变化。刚导入的新书已由 confirmBook 核验过内容。
-                    if (f.world && f.world !== f.base.world && f.world !== f.pendingWorld) await checkBinding(f.world);
-                    written = await storePerson(f.id, f.user, f.world, photo, base, receipt);
+                    const pending = f.pendingWorld?.name === f.world ? f.pendingWorld : undefined;
+                    if (!pending && f.world && f.world !== f.base.world) await checkBinding(f.world);
+                    written = await storePerson(f.id, f.user, f.world, photo, base, receipt, pending);
                     if (missing && !await avatarExists(written)) throw new Error('defaultPending');
                     if (f.photo) {
                         const verify = () => confirmAvatar(written!, f.preview, f.art ? undefined : f.photo!);
@@ -805,9 +859,10 @@ export class Library {
                     this.draw(!!base, id);
                 }
             }
-            if (!use) {
+            if (!use && !this.abort.signal.aborted) {
                 if (receipt.lateFailure) this.note(this.tr('nativeRefreshFailed'), true);
-                else this.note(this.tr('saved') + ' · ' + f.user.name);
+                else if (this.form.id === id) this.note(this.tr('saved') + ' · ' + this.form.user.name);
+                else this.note(this.tr('missing'), true);
             }
         });
     }
@@ -821,12 +876,32 @@ export class Library {
             return;
         }
         if (!this.fresh(selected)) return;
+        const host = api();
         const original = artwork(id);
         const art = original && { ...original, crop: { ...original.crop } };
-        const verifyArtwork = () => {
-            if (!sameArt(art, artwork(id))) throw new Error('stalePersona');
-        };
         const pop = this.popup(this.tr('dual') + ' · ' + user.name, 'pmx-export');
+        // 普通头像被同页替换后 URL 可以完全不变。监听从预览到编码完成，
+        // 独立立绘则只核对它自己的来源。取消时不能留下监听器。
+        let portraitChanged = false;
+        const updated = (event: unknown) => {
+            const target = typeof event === 'string' ? event : (event as { avatarId?: unknown } | null)?.avatarId;
+            if (typeof target !== 'string' || target === id) portraitChanged = true;
+        };
+        const events = art || !host.eventSource?.on || !host.eventSource.removeListener ? [] :
+            ['PERSONA_UPDATED', 'PERSONA_DELETED', 'PERSONA_CREATED']
+            .map(key => host.eventTypes?.[key]).filter((key): key is string => !!key);
+        const stopWatching = () => {
+            for (const key of events.splice(0)) host.eventSource.removeListener(key, updated);
+            this.abort.signal.removeEventListener('abort', stopWatching);
+            pop.removeEventListener('close', stopWatching);
+        };
+        const verifyArtwork = () => {
+            if (!portraitChanged && sameArt(art, artwork(id))) return;
+            // 原版没有区分换头像和改正文。先报告明确的字段冲突，再请用户复核图片。
+            if (!this.fresh(selected)) throw new Error('cancel');
+            this.refreshSaved();
+            throw new Error('stalePortrait');
+        };
         const desc = make('div', 'pmx-stack');
         desc.append(make('p', '', this.tr('dualDetail')), make('p', 'pmx-muted', this.tr(art ? 'exportArt' : 'exportHelp')));
         const check = make('input');
@@ -851,16 +926,16 @@ export class Library {
         };
         const notes = include('exportNotes', !!user.notes);
         const tags = include('exportTags', !!user.tags?.length);
-        const host = api();
         if (host.characterCards?.import && mayRenameCharacter(user.name)) {
             desc.append(make('p', 'pmx-warning', this.tr('characterNameRisk')));
         }
         let snapshot: Book | undefined;
         const aiTitle = world && host.characterCards?.import ? bookTicket(world, 'AI').name : '';
         const deliver = (asCharacter: boolean) => {
-            if (check.checked && !snapshot) return;
+            if (!pop.open || this.loading || (check.checked && !snapshot)) return;
             const book = check.checked && snapshot ? (asCharacter ? { ...snapshot, name: aiTitle } : snapshot) : undefined;
             const person = shareProfile(user, notes.checked, tags.checked);
+            pop.removeEventListener('close', stopWatching);
             pop.close();
             void this.task(async () => {
                 if (!this.fresh(selected)) return;
@@ -868,6 +943,9 @@ export class Library {
                 const { png } = await this.read(async signal => {
                     if (book && !stillBound(id, world)) throw new Error('changedBook');
                     const image = art ? await readArtwork(art, signal, cover.checked) : await loadPortrait(id, signal);
+                    if (signal.aborted) throw new Error('cancel');
+                    if (book && !stillBound(id, world)) throw new Error('changedBook');
+                    verifyArtwork();
                     try {
                         return await work({ kind: 'save', image, fullResolution: !!art, person,
                             ...(art && { expectedSize: exportArt(art, cover.checked).expectedSize }), ...(book && { book }) }, signal);
@@ -894,7 +972,7 @@ export class Library {
                 }
                 downloadFile(png, fileLabel(user.name));
                 this.note(this.tr('downloaded'));
-            });
+            }).finally(stopWatching);
         };
         const bar = make('div', 'pmx-line pmx-end pmx-wrap');
         const local = button(this.tr('toLibrary'), () => {
@@ -965,5 +1043,10 @@ export class Library {
         }
         pop.append(desc, bar);
         pop.showModal();
+        if (events.length) {
+            for (const key of events) host.eventSource.on(key, updated);
+            this.abort.signal.addEventListener('abort', stopWatching, { once: true });
+            pop.addEventListener('close', stopWatching, { once: true });
+        }
     }
 }

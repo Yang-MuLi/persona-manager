@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { crc32, deflateSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { resolveObjectURL } from 'node:buffer';
 import { chunk, exact, png, tag } from './fixtures.mjs';
@@ -119,6 +120,27 @@ async function read(blob) {
     return entries;
 }
 
+test('unverified legacy stock data stays out of ZIP pixels, text and framing and triggers a partial warning', async t => {
+    const id = 'user-default.png';
+    const { host, state, run } = setup(t, { [id]: '兔子' });
+    host.powerUserSettings.persona_descriptions = { [id]: { description: 'current' } };
+    host.extensionSettings.personaManager = {
+        cardInfo: { [id]: { notes: 'private', tags: ['old'] } }, illustrations: { [id]: art }, favorites: [id],
+    };
+    state.photos.set(avatar(id), png());
+    const result = await run();
+    assert.deepEqual(result.issues.map(row => [row.code, row.name]), [['backupUnlinked', id]]);
+    assert.deepEqual(state.calls, [avatar(id)]);
+    assert.equal(result.count, 1);
+    const [{ card }] = await read(result.blob);
+    assert.equal(card.profile.body, 'current');
+    assert.equal(card.profile.notes, undefined);
+    assert.equal(card.profile.tags, undefined);
+    assert.equal(card.backupFrame, undefined);
+    assert.deepEqual(host.extensionSettings.personaManager.unlinked[id][0].illustration, art);
+    assert.deepEqual((await reviewBackup(t)).rows, [id + ' · backupUnlinked']);
+});
+
 test('one card overlaps its two reads and waits for the book before encoding', async t => {
     const { host, state, run } = setup(t);
     const gate = Promise.withResolvers();
@@ -133,6 +155,74 @@ test('one card overlaps its two reads and waits for the book before encoding', a
     assert.equal(count, 3);
     assert.deepEqual(state.reads, ['图书室']);
     assert.deepEqual((await read(blob)).map(({ card }) => card.book?.name), ['图书室', '图书室', undefined]);
+});
+
+function sharedBooks(t, order = 'ABA') {
+    const ids = [...order].map((_, i) => String.fromCharCode(97 + i) + '.png');
+    const lab = setup(t, Object.fromEntries(ids.map((id, i) => [id, '卡' + (i + 1)])));
+    const { host, state } = lab;
+    for (const [i, id] of ids.entries()) {
+        host.powerUserSettings.persona_descriptions[id] = { lorebook: order[i] === '-' ? '' : order[i] };
+        state.photos.set(avatar(id), png());
+    }
+    host.getWorldInfoNames = () => ['A', 'B', 'C'];
+    host.loadWorldInfo = async name => {
+        state.reads.push(name);
+        const content = name === 'A' ? state.content ?? '旧版' : name;
+        return { entries: { 0: { uid: 0, key: ['海风'], content, automationId: String(state.reads.length) } } };
+    };
+    return lab;
+}
+
+test('a silent change on rereading a book stops the ZIP, and retry starts with a fresh digest', async t => {
+    const { run, state } = sharedBooks(t, 'AABAC');
+    state.intercept = () => { if (state.jobs === 1) state.content = '新版'; };
+    await assert.rejects(run(), { message: 'backupChanged' });
+    assert.deepEqual(state.reads, ['A', 'B', 'A']);
+    assert.equal(state.jobs, 3);
+    const { blob, issues } = await run();
+    assert.deepEqual(issues, []);
+    assert.deepEqual((await read(blob)).map(e => e.card.book.entries[0].content), ['新版', '新版', 'B', '新版', 'C']);
+});
+
+test('HTTP hosts can compare only the nonconsecutive shared book using the built-in SHA-256 library', async t => {
+    const { run, state } = sharedBooks(t, 'AA-ABBAC');
+    const hashed = [];
+    replace(t, 'crypto', {});
+    window.SillyTavern.libs = { sha256(text) {
+        hashed.push(JSON.parse(text).name);
+        return createHash('sha256').update(text).digest('hex');
+    } };
+    const { count, issues } = await run();
+    assert.deepEqual([count, issues], [8, []]);
+    assert.deepEqual(state.reads, ['A', 'B', 'A', 'C']);
+    assert.deepEqual(hashed, ['A', 'A']);
+});
+
+test('missing repeated book remains a partial backup, and unavailable digests never allow mixed copies', async t => {
+    const { host, run } = sharedBooks(t);
+    replace(t, 'crypto', {});
+    await assert.rejects(run(), { message: 'backupBookCheckFailed' });
+    const original = host.loadWorldInfo;
+    let seen = false;
+    host.loadWorldInfo = name => {
+        if (name === 'A') {
+            if (seen) throw new Error('deleted');
+            seen = true;
+        }
+        return original(name);
+    };
+    const { blob, issues } = await run();
+    assert.deepEqual(issues.map(x => [x.index, x.code, x.filename]), [[3, 'backupNoBook', '卡3.png']]);
+    assert.deepEqual((await read(blob)).map(e => e.card.book?.name), ['A', 'B', undefined]);
+});
+
+test('cancelling during a shared book digest prevents encoding or reading the next card', async t => {
+    const { run, state, controller } = sharedBooks(t);
+    replace(t, 'crypto', { subtle: { async digest() { controller.abort(); return new ArrayBuffer(32); } } });
+    await assert.rejects(run(), { message: 'cancel' });
+    assert.deepEqual(state.reads, ['A']);
+    assert.equal(state.jobs, 0);
 });
 
 test('a missing image cancels its pending book read before advancing to the next card', async t => {
@@ -220,11 +310,7 @@ test('absent book, missing original, and skipped personas are all surfaced befor
     assert.equal(state.reads.length, 0);
 });
 
-test('the partial-download dialog identifies the same card as the gallery and waits for consent', async t => {
-    const { host } = setup(t, { 'c.png': 'User', 'a.png': '幽香', 'b.png': '幽香', 'gone.png': '路人' });
-    const desc = host.powerUserSettings.persona_descriptions;
-    desc['a.png'] = { title: '春日', lorebook: '群山' };
-    desc['b.png'] = { title: '冬日', lorebook: '图书室' };
+async function reviewBackup(t) {
     const rows = [], buttons = [], downloads = [];
     const createElement = tag => {
         const node = {
@@ -244,9 +330,18 @@ test('the partial-download dialog identifies the same card as the gallery and wa
         abort: new AbortController(), popup: () => dialog, tr: key => key,
         words: { readable: error => error.message }, note() {},
     });
-    assert.deepEqual(rows.map(row => row.textContent), [
-        '幽香 · #1 · 春日 · book 群山 · backupNoBook',
-        '路人 · backupSkipped photoFail',
+    return { rows: rows.map(row => row.textContent), buttons, downloads, dialog };
+}
+
+test('the partial-download dialog identifies the same card as the gallery and waits for consent', async t => {
+    const { host } = setup(t, { 'c.png': 'User', 'a.png': '幽香', 'b.png': '幽香', 'gone.png': '路人' });
+    const desc = host.powerUserSettings.persona_descriptions;
+    desc['a.png'] = { title: '春日', lorebook: '群山' };
+    desc['b.png'] = { title: '冬日', lorebook: '图书室' };
+    const { rows, buttons, downloads, dialog } = await reviewBackup(t);
+    assert.deepEqual(rows, [
+        'backupIndex 2 · 幽香 · #1 · title 春日 · book 群山 · backupFile 幽香.png · backupNoBook',
+        'backupIndex 4 · 路人 · backupSkipped photoFail',
     ]);
     assert.equal(dialog.open, true);
     assert.equal(downloads.length, 0);
@@ -256,6 +351,21 @@ test('the partial-download dialog identifies the same card as the gallery and wa
     assert.match(downloads[0].name, /-partial\.zip$/);
     assert.deepEqual((await read(downloads[0].blob)).map(({ card }) => [card.profile.title, card.book?.name]),
         [['', undefined], ['春日', undefined], ['冬日', '图书室']]);
+});
+
+test('warnings distinguish a title from a separator in the name and report the assigned ZIP filename', async t => {
+    const { host, state } = setup(t, { 'a.png': '海棠 · 春日', 'b.png': '海棠', 'c.png': '海棠 (2)', 'd.png': '海棠' });
+    state.photos.delete(full);
+    for (const id of ['a.png', 'b.png', 'd.png']) state.photos.set(avatar(id), png());
+    host.powerUserSettings.persona_descriptions = {
+        'a.png': {}, 'b.png': { title: '春日' }, 'd.png': { lorebook: '失踪' },
+    };
+    const { rows } = await reviewBackup(t);
+    assert.deepEqual(rows, [
+        'backupIndex 1 · 海棠 · 春日 · backupFile 海棠 · 春日.png · backupNoArt',
+        'backupIndex 2 · 海棠 · #1 · title 春日 · backupFile 海棠.png · backupNoArt',
+        'backupIndex 4 · 海棠 · #2 · book 失踪 · backupFile 海棠 (3).png · backupNoBook',
+    ]);
 });
 
 test('a skipped same-name card keeps its original gallery number even across NFC and case variants', async t => {

@@ -20,7 +20,8 @@ export function directory(s: Library) {
     let matches = characters;
     const more = button(s.tr('more'), () => paint(), 'caret');
     function paint() {
-        more.remove();
+        const advance = document.activeElement === more;
+        let first: HTMLButtonElement | undefined;
         for (const item of matches.slice(shown, shown + 30)) {
             const entry = button(item.name, () => {
                 pop.close();
@@ -38,7 +39,11 @@ export function directory(s: Library) {
             text.append(make('small', '', item.file));
             entry.prepend(img);
             panel.append(entry);
+            first ??= entry;
         }
+        // 先交接键盘焦点再移除按钮。筛选、输入法选词时仍让搜索框保留焦点。
+        if (advance) (first ?? search).focus({ preventScroll: true });
+        more.remove();
         shown += 30;
         if (!matches.length) panel.append(make('p', 'pmx-muted', s.tr('noCharacters')));
         if (shown < matches.length) panel.append(more);
@@ -56,6 +61,11 @@ export function directory(s: Library) {
     };
     search.addEventListener('input', event => { if (!(event as InputEvent).isComposing) filter(); });
     search.addEventListener('compositionend', filter);
+    pop.onkeydown = event => {
+        // 组合键不能顺手选中刚获得焦点的角色。普通回车与原生 Esc 保持原行为。
+        if (event.key === 'Enter' && (event.ctrlKey || event.altKey || event.metaKey) &&
+            !event.isComposing && event.keyCode !== 229) event.preventDefault();
+    };
     pop.append(search, panel);
     pop.showModal();
     paint();

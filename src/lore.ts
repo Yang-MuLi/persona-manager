@@ -38,15 +38,18 @@ const bounded = (max: number) => (x: unknown) =>
 const nonnegative = (x: unknown) => typeof x === 'number' && x >= 0 && x <= Number.MAX_SAFE_INTEGER ? x : undefined;
 const recursion = (x: unknown) => bool(x) ?? nonnegative(x);
 
-// /setentryfield 对原值为 null 的选项直接保存字符串。角色和扫描深度仍只允许整数。
-function commandInteger(max = Number.MAX_SAFE_INTEGER) {
-    const read = integer(max);
-    return (x: unknown) => read(typeof x === 'string' && /^\+?\d{1,16}(?:\.0+)?$/.test(x.trim()) ? Number(x) : x);
-}
-// 酒馆按原数值算到期轮次，向下取整会让 1.5 轮的黏性或冷却提前失效。
-function timer(x: unknown) {
+// /setentryfield 对原值为 null 的选项直接保存字符串。角色仍只允许整数。
+const role = integer(2);
+const commandRole = (x: unknown) => role(typeof x === 'string' && /^\+?\d{1,16}(?:\.0+)?$/.test(x.trim()) ? Number(x) : x);
+// 扫描深度和计时保留原数值。提前取整会改变聊天切片、递归匹配或到期轮次。
+function commandNumber(x: unknown) {
     if (typeof x === 'string' && /^\+?(?:\d{1,16}(?:\.\d*)?|\.\d+)$/.test(x.trim())) x = Number(x);
     return nonnegative(x);
+}
+// 酒馆先按真值登记黏性和冷却，再按数字计算到期轮次。命令写的 "0" 会登记，数值框写的 0 不会。
+function timedEffect(x: unknown) {
+    const value = commandNumber(x);
+    return value === 0 && typeof x === 'string' ? '0' : value;
 }
 // 1.20.1 的扫描器与下拉框都按真值判断，字符串 "false" 也会开启。布尔 false 仍然关闭。
 const commandFlag = (x: unknown) => typeof x === 'string' && /^(true|false|on|off|0|1)$/i.test(x.trim()) ? true : bool(x);
@@ -55,14 +58,14 @@ const probabilityFlag = (x: unknown) => typeof x === 'number' && x >= 0 && x <= 
 
 // 每个字段只登记一次卡片名、原生名和校验器，避免每条数据重复判断字段属于哪一类。
 const fields = {
-    position: ['position', integer(7)], depth: ['depth', integer()], role: ['role', commandInteger(2)],
+    position: ['position', integer(7)], depth: ['depth', nonnegative], role: ['role', commandRole],
     probability: ['probability', bounded(100)], useProbability: ['useProbability', probabilityFlag],
-    scan_depth: ['scanDepth', commandInteger()], match_whole_words: ['matchWholeWords', commandFlag],
+    scan_depth: ['scanDepth', commandNumber], match_whole_words: ['matchWholeWords', commandFlag],
     case_sensitive: ['caseSensitive', commandFlag], exclude_recursion: ['excludeRecursion', bool],
     prevent_recursion: ['preventRecursion', bool], delay_until_recursion: ['delayUntilRecursion', recursion],
     display_index: ['displayIndex', integer()], selectiveLogic: ['selectiveLogic', integer(3)],
     group: ['group', text], group_weight: ['groupWeight', bounded(10000)], group_override: ['groupOverride', bool],
-    use_group_scoring: ['useGroupScoring', commandFlag], sticky: ['sticky', timer], cooldown: ['cooldown', timer], delay: ['delay', timer],
+    use_group_scoring: ['useGroupScoring', commandFlag], sticky: ['sticky', timedEffect], cooldown: ['cooldown', timedEffect], delay: ['delay', commandNumber],
     match_persona_description: ['matchPersonaDescription', bool], match_character_description: ['matchCharacterDescription', bool],
     match_scenario: ['matchScenario', bool], match_character_personality: ['matchCharacterPersonality', bool],
     match_character_depth_prompt: ['matchCharacterDepthPrompt', bool], match_creator_notes: ['matchCreatorNotes', bool],

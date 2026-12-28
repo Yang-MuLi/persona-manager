@@ -77,10 +77,12 @@ test('ZIP stores exact PNGs by reference and writes portable UTF-8 names, CRCs a
 
 test('ZIP duplicate names account for NFC, case and explicit user suffixes', async () => {
     const archive = new PngArchive();
+    const assigned = [];
     for (const name of ['Cafe\u0301.png', 'Café (2).png', 'CAFÉ.png', 'café.PNG', 'café (2).png', '同名.png', '同名.png']) {
-        archive.add(name, file, checksum);
+        assigned.push(archive.add(name, file, checksum));
     }
-    assert.deepEqual((await inspect(archive)).map(e => e.name), [
+    assert.deepEqual((await inspect(archive)).map(e => e.name), assigned);
+    assert.deepEqual(assigned, [
         'Café.png', 'Café (2).png', 'CAFÉ (3).png', 'café (4).PNG', 'café (2) (2).png', '同名.png', '同名 (2).png',
     ]);
 });

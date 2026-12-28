@@ -34,6 +34,22 @@ export function catalog(items: Item[]) {
     return { sorted, untagged };
 }
 
+function withoutRemovedTag(value: string, key: string) {
+    // 单个搜索词可以是子串，导入的整个标签也可能自带逗号。多项输入只去掉同名项。
+    const term = tagKey(value);
+    if (term === key) return '';
+    if (!/[,，\r\n]/.test(value)) return key.includes(term) ? '' : value;
+    const parts = value.split(/([,，\r\n]+)/);
+    let kept = '', removed = false;
+    for (let i = 0; i < parts.length; i += 2) {
+        const part = parts[i]!;
+        if (tagKey(part) === key) { removed = true; continue; }
+        // 仅略过空白字段。控制字符等不合法内容仍需留给整批校验。
+        if (!/^\p{Zs}*$/u.test(part)) kept += (kept ? parts[i - 1] : '') + part;
+    }
+    return removed ? kept : value;
+}
+
 export function editTags(s: Library, filter: boolean, after: () => void) {
     if (s.abort.signal.aborted || !s.modal.open || s.modal.querySelector('dialog[open]')) return;
     const f = s.form;
@@ -89,7 +105,10 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
             selected.set(entry.key, entry.name);
         }
         // 用搜索词找到并移除标签后，应用时不能又把它建回来。腾位置时保留无关的新输入。
-        if (!filter && (!fromTray || entry?.key.includes(tagKey(input.value)))) input.value = '';
+        if (!filter && entry) {
+            const pending = fromTray ? withoutRemovedTag(input.value, entry.key) : '';
+            if (pending !== input.value) input.value = pending;
+        }
         if (!alert.hidden) alert.hidden = filter || !input.value.trim() || !!typedAdditions();
         renderSelection();
         render(entry?.key ?? null);

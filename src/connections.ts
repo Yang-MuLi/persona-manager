@@ -1,3 +1,5 @@
+import type { Unlinked } from './host.js';
+
 // 监听改名和切换只用酒馆上下文。真正需要核对身份时才加载读写人设的模块。
 const api = () => window.SillyTavern.getContext();
 
@@ -9,41 +11,161 @@ type Listener = (first?: unknown, second?: string) => void;
 // 删除中断时，原版查询可能回退到第一条记录。等实际切换事件后再信任当前身份。
 export const unconfirmedSelection = new WeakSet<Settings>();
 
-// “角色转人设”按姓名复用同一个文件名。停用期间收不到删除事件，靠描述记录中的随机标记辨认新旧身份。
-// 不记录人设正文，不触发整份设置的保存。旧版资料仅从第一次能够辨认身份之后开始保护。
-export function reconcileOwners(ctx: Context, changed?: string[]) {
-    if (changed && !changed.some(id => typeof id === 'string' && id.endsWith(' (Persona).png'))) return;
+// 1.20.1 的原版 JSON 可以复用任一头像 ID，恢复时还会跳过创建事件。
+// 随正常设置写入保存两边各 12 个随机字节。标记只用来核对归属，不能鉴别备份的来源。
+type Prefs = NonNullable<Context['extensionSettings']['personaManager']>;
+type Details = Settings['persona_descriptions'][string];
+const stock = 'user-default.png';
+const own = <T>(rows: Record<string, T> | undefined, id: string) =>
+    rows && Object.hasOwn(rows, id) ? rows[id] : undefined;
+function put<T>(rows: Record<string, T>, id: string, value: T) {
+    // 头像 ID 出自原版 JSON，连 __proto__ 也只能是普通键。
+    Object.defineProperty(rows, id, { value, enumerable: true, configurable: true, writable: true });
+}
+function stamp(prefs: Prefs, id: string, details: Details, token?: string) {
+    const mark = token ?? Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
+    if (!prefs.owners || typeof prefs.owners !== 'object' || Array.isArray(prefs.owners)) prefs.owners = {};
+    if (!token) details.pmxIdentity = mark;
+    put(prefs.owners, id, mark);
+}
+function owner(prefs: Prefs, id: string) {
+    const token = own(prefs.owners, id);
+    return typeof token === 'string' && token ? token : undefined;
+}
+function nativeMark(details?: Details) {
+    return details && Object.hasOwn(details, 'pmxIdentity') && typeof details.pmxIdentity === 'string'
+        ? details.pmxIdentity : undefined;
+}
+const hasFields = (prefs: Prefs, id: string) => Object.hasOwn(prefs.cardInfo ?? {}, id) || Object.hasOwn(prefs.illustrations ?? {}, id);
+const writable = (details?: Details): details is Details =>
+    !!details && typeof details === 'object' && !Array.isArray(details) && Object.isExtensible(details);
+
+// 旧 JSON 可能只有姓名。只在明确写入时补齐这一张，默认值与酒馆 1.20.1 切换人设时一致。
+export function ensureDescription(ctx: Context, id: string): Details {
+    const { personas, persona_descriptions: rows } = ctx.powerUserSettings;
+    if (!Object.hasOwn(personas, id)) throw new Error('missing');
+    const details = own(rows, id);
+    if (writable(details)) return details;
+    if (details != null || !rows || !Object.isExtensible(rows)) throw new Error('invalidProfile');
+    const blank: Details = { description: '', position: 0, depth: 2, role: 0, lorebook: '', connections: [], title: '' };
+    put(rows, id, blank);
+    return blank;
+}
+
+function waiting(prefs: Prefs, id: string) {
+    const rows = own(prefs.unlinked, id);
+    return Array.isArray(rows) ? rows : [];
+}
+
+export function pendingExtras(ctx: Context) {
+    const prefs = ctx.extensionSettings?.personaManager;
+    if (!prefs) return [];
+    return Object.keys(prefs.unlinked ?? {}).flatMap(id => waiting(prefs, id)
+        .filter(entry => entry && typeof entry === 'object' && !Array.isArray(entry))
+        .map(entry => ({ id, entry })));
+}
+
+// 只有收到明确的原生删除或创建事件才沿用原版清理行为。停用期间错过的事件不能靠猜。
+function drop(prefs: Prefs, id: string) {
+    if (prefs.cardInfo) delete prefs.cardInfo[id];
+    if (prefs.illustrations) delete prefs.illustrations[id];
+    if (prefs.owners) delete prefs.owners[id];
+}
+export function clearExtras(ctx: Context, id: string) {
+    const prefs = ctx.extensionSettings?.personaManager;
+    if (!prefs) return;
+    const favorites = Array.isArray(prefs.favorites) ? prefs.favorites : [];
+    const starred = favorites.includes(id);
+    if (!starred && !hasFields(prefs, id) && !owner(prefs, id)) return;
+    if (starred) prefs.favorites = favorites.filter(item => item !== id);
+    drop(prefs, id);
+    ctx.saveSettingsDebounced();
+}
+
+function reattach(prefs: Prefs, starred: Set<string>, source: string, entry: Unlinked, id: string, details: Details, token?: string) {
+    stamp(prefs, id, details, token);
+    if (Object.hasOwn(entry, 'cardInfo')) put(prefs.cardInfo ??= {}, id, entry.cardInfo!);
+    if (Object.hasOwn(entry, 'illustration')) put(prefs.illustrations ??= {}, id, entry.illustration!);
+    if (entry.favorite === true) starred.add(id);
+    const rows = waiting(prefs, source);
+    rows.splice(rows.indexOf(entry), 1);
+    if (!rows.length) delete prefs.unlinked![source];
+}
+
+// 同一张卡的各字段一起移动，不另存正文、图片或标签副本。用户确认时再查一次，以免覆盖刚保存的新资料。
+export function recoverExtras(ctx: Context, source: string, entry: Unlinked, id: string) {
+    verifyOwner(ctx, id);
+    const prefs = ctx.extensionSettings?.personaManager;
+    if (!prefs || !waiting(prefs, source).includes(entry) || !Object.hasOwn(ctx.powerUserSettings.personas, id) ||
+        typeof ctx.saveSettingsDebounced !== 'function') throw new Error('staleAction');
+    if (hasFields(prefs, id)) throw new Error('extrasOccupied');
+    const details = ensureDescription(ctx, id);
+    const starred = new Set(Array.isArray(prefs.favorites) ? prefs.favorites : []);
+    reattach(prefs, starred, source, entry, id, details);
+    if (entry.favorite) prefs.favorites = [...starred];
+    ctx.saveSettingsDebounced();
+}
+
+// 单张读取的常见路径只查两个短标记，避免每个头像都遍历一次收藏夹。
+export function verifyOwner(ctx: Context, id: string) {
+    const prefs = ctx.extensionSettings?.personaManager;
+    if (!prefs || !ctx.powerUserSettings?.persona_descriptions) return;
+    const token = owner(prefs, id);
+    const mark = nativeMark(own(ctx.powerUserSettings.persona_descriptions, id));
+    if (token && token === mark && Object.hasOwn(ctx.powerUserSettings.personas, id)) return;
+    if (!token) {
+        if (id !== stock && !mark) return;
+        if (!hasFields(prefs, id) && !(mark && own(prefs.unlinked, id)) &&
+            !(Array.isArray(prefs.favorites) && prefs.favorites.includes(id))) return;
+    }
+    reconcileOwners(ctx, [id], 'verify');
+}
+
+export function reconcileOwners(ctx: Context, changed?: string[], mode: 'startup' | 'verify' | 'write' = 'startup') {
     const prefs = ctx.extensionSettings?.personaManager;
     const host = ctx.powerUserSettings;
     if (!prefs || !host?.personas || !host.persona_descriptions) return;
     const favorites = Array.isArray(prefs.favorites) ? prefs.favorites : [];
-    let known = prefs.owners && typeof prefs.owners === 'object' && !Array.isArray(prefs.owners) ? prefs.owners : undefined;
-    const ids = changed ?? new Set([...Object.keys(known ?? {}), ...Object.keys(prefs.cardInfo ?? {}),
-        ...Object.keys(prefs.illustrations ?? {}), ...favorites]);
+    const ids = changed ?? new Set([...Object.keys(prefs.owners ?? {}), ...Object.keys(prefs.cardInfo ?? {}),
+        ...Object.keys(prefs.illustrations ?? {}), ...Object.keys(prefs.unlinked ?? {}), ...favorites]);
     const starred = new Set(favorites);
-    const before = starred.size;
+    let changedStars = false;
     for (const id of ids) {
-        if (typeof id !== 'string' || !id.endsWith(' (Persona).png')) continue;
-        const details = host.persona_descriptions[id];
-        const token = known && Object.hasOwn(known, id) && typeof known[id] === 'string' ? known[id] : undefined;
-        const attached = starred.has(id) || Object.hasOwn(prefs.cardInfo ?? {}, id) || Object.hasOwn(prefs.illustrations ?? {}, id);
-        if (!attached) { if (known) delete known[id]; continue; }
-        if (token && (!Object.hasOwn(host.personas, id) || token !== details?.pmxIdentity)) {
-            // 只解除旧元数据的关联，服务器上的原图不随之删除。
-            if (prefs.cardInfo) delete prefs.cardInfo[id];
-            if (prefs.illustrations) delete prefs.illustrations[id];
-            starred.delete(id);
-            if (known) delete known[id];
-        } else if (!token && Object.hasOwn(host.personas, id) && details && typeof details === 'object' &&
-            !Array.isArray(details) && Object.isExtensible(details)) {
-            const mark = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
-            details.pmxIdentity = mark;
-            if (!known) prefs.owners = known = {};
-            known[id] = mark;
+        if (typeof id !== 'string') continue;
+        const exists = Object.hasOwn(host.personas, id);
+        const details = exists ? own(host.persona_descriptions, id) : undefined;
+        const mark = nativeMark(details), token = owner(prefs, id);
+        if (starred.has(id) || hasFields(prefs, id)) {
+            // 老版未标记的普通头像仍按原有 ID 迁移。出厂 ID 由各账号共用，先由用户核对。
+            const uncertain = token ? token !== mark : mode !== 'write' &&
+                (id === stock || !!mark || (mode === 'startup' && !writable(details)));
+            if (!uncertain) {
+                if (!token && mode !== 'verify' && writable(details)) stamp(prefs, id, details);
+                continue;
+            }
+            const entry: Unlinked = {};
+            if (token) entry.token = token;
+            if (starred.has(id)) entry.favorite = true;
+            if (Object.hasOwn(prefs.cardInfo ?? {}, id)) entry.cardInfo = prefs.cardInfo![id]!;
+            if (Object.hasOwn(prefs.illustrations ?? {}, id)) entry.illustration = prefs.illustrations![id]!;
+            const rows = waiting(prefs, id);
+            rows.push(entry);
+            if (!prefs.unlinked || typeof prefs.unlinked !== 'object' || Array.isArray(prefs.unlinked)) prefs.unlinked = {};
+            put(prefs.unlinked, id, rows);
+            drop(prefs, id);
+            if (starred.delete(id)) changedStars = true;
+        } else if (token) {
+            delete prefs.owners![id];
+            if (mode === 'write' && token === mark && writable(details)) delete details.pmxIdentity;
         }
+        // 先重启、再恢复自己备份时，只有同 ID 同标记才能自动找回。无标记绝不自动认领。
+        if (!mark || !details) continue;
+        const matching = waiting(prefs, id).find(row => row?.token === mark);
+        if (!matching) continue;
+        reattach(prefs, starred, id, matching, id, details, mark);
+        if (matching.favorite) changedStars = true;
     }
-    // 一次恢复可能淘汰很多旧 ID。处理完再写回，避免每删一项就复制整张收藏表。
-    if (starred.size !== before) prefs.favorites = [...starred];
+    if (changedStars) prefs.favorites = [...starred];
 }
 
 function contact(ctx: Context): Connection | undefined {

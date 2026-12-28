@@ -41,7 +41,7 @@ test('undo compares the whole draft without clearing pending portraits, imports,
         assert.equal(draftChanged(f), false, key);
     }
     for (const pending of [{ source: {} }, { photo: new Blob() }, { art: {} }, { book: {}, embed: false },
-        { pendingWorld: 'new book' }, { world: '' }]) {
+        { pendingWorld: { name: 'new book' } }, { world: '' }]) {
         assert.equal(draftChanged({ ...f, ...pending }), true);
     }
     const fresh = draft();

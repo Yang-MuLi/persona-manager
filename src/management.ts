@@ -1,10 +1,10 @@
 import { button, icon, make, type Glyph } from './dom.js';
-import { api, current, linkFlags, links, type Lock } from './host.js';
-import { connectionConflicts, selectionPending, stillSameChat } from './connections.js';
-import { artwork } from './art.js';
+import { api, current, linkedPreferences, linkFlags, links, type Lock } from './host.js';
+import { connectionConflicts, pendingExtras, recoverExtras, selectionPending, stillSameChat } from './connections.js';
+import { artwork, artUrl } from './art.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
-import { characterCount } from './profile.js';
+import { cardExtras, characterCount } from './profile.js';
 
 // 这些操作保留酒馆自己的对话框、当前聊天判断与数据格式。选择器均为固定常量。
 const targets = {
@@ -60,6 +60,65 @@ function syncButton(s: Library, id: string, pop: HTMLDialogElement) {
     return action;
 }
 
+// 只有主动打开核对框才预览旧资料，卡册搜索、普通导出、ZIP 都不读取这里的内容。
+export function reviewExtras(s: Library) {
+    const { id, base } = s.form;
+    const prefs = id && linkedPreferences(id);
+    const rows = pendingExtras(api());
+    if (!rows.length) { s.note(s.tr('staleAction'), true); return; }
+    const pop = s.popup(s.tr('reviewExtras'), 'pmx-tools');
+    const select = make('select');
+    select.setAttribute('aria-label', s.tr('reviewExtras'));
+    for (const [i, row] of rows.entries()) select.append(new Option('#' + (i + 1) + ' · ' + row.id, String(i)));
+    select.value = String(Math.max(0, rows.findIndex(row => row.id === id)));
+    const preview = make('div', 'pmx-stack pmx-review');
+    const show = () => {
+        const row = rows[Number(select.value)];
+        preview.replaceChildren();
+        if (!row) return;
+        const { cardInfo, illustration, favorite } = row.entry;
+        const info = cardExtras(cardInfo?.notes, cardInfo?.tags);
+        const art = illustration && artwork(row.id, { [row.id]: illustration });
+        if (favorite) preview.append(make('span', 'pmx-muted', s.tr('wasFavorite')));
+        if (info.notes) preview.append(make('p', 'pmx-read', info.notes));
+        if (info.tags) preview.append(make('p', 'pmx-read', info.tags.join(' · ')));
+        if (info.limited || (illustration && !art)) preview.append(make('p', 'pmx-warning', s.tr('invalidProfile')));
+        if (art) {
+            const image = make('img'), scale = Math.min(1, 168 / Math.max(art.width, art.height));
+            image.width = Math.max(1, Math.round(art.width * scale));
+            image.height = Math.max(1, Math.round(art.height * scale));
+            image.alt = s.tr('viewArt');
+            image.onerror = () => image.replaceWith(make('p', 'pmx-warning', s.tr('artMissing')));
+            image.src = artUrl(art, true);
+            preview.append(image);
+        }
+    };
+    const stack = make('div', 'pmx-stack');
+    stack.append(make('p', 'pmx-warning', s.tr('extrasHint')), select, preview);
+    pop.append(stack);
+    select.onchange = show;
+    show();
+    if (!id || !prefs) pop.append(make('p', 'pmx-warning', s.tr('extrasNeedPersona')));
+    else if (s.dirty) pop.append(make('p', 'pmx-warning', s.tr('saveFirst')));
+    else if (Object.hasOwn(prefs.cardInfo ?? {}, id) || Object.hasOwn(prefs.illustrations ?? {}, id)) {
+        pop.append(make('p', 'pmx-warning', s.tr('extrasOccupied')));
+    } else {
+        const target = base.user.name + ' · ' + id;
+        pop.append(make('h4', 'pmx-person-heading', target), button(s.tr('attachExtras'), () => {
+            const row = rows[Number(select.value)];
+            if (!row) return;
+            pop.close();
+            s.confirm(s.tr('confirmExtras').replace('{{name}}', () => target), s.tr('attachExtras'), () => void s.task(async () => {
+                if (s.dirty || s.form.id !== id || !s.fresh(base)) return;
+                recoverExtras(api(), row.id, row.entry, id);
+                s.refreshSaved();
+                s.note(s.tr('extrasRecovered'));
+            }));
+        }, 'check', 'pmx-primary'));
+    }
+    pop.showModal();
+}
+
 export function tools(s: Library) {
     const pop = s.popup(s.tr('tools'), 'pmx-tools');
     const group = make('div', 'pmx-toolgrid');
@@ -76,6 +135,7 @@ export function tools(s: Library) {
     backup.title = s.tr('backupTitle');
     group.append(fromList, fromImage, backup, nativeButton(s, 'restore', 'upload', pop),
         nativeButton(s, 'stats', 'stats', pop), classic);
+    if (pendingExtras(api()).length) group.append(button(s.tr('reviewExtras'), () => { pop.close(); reviewExtras(s); }, 'note'));
     const prefs = make('div', 'pmx-stack pmx-settings');
     for (const key of Object.keys(switches) as (keyof typeof switches)[]) {
         const target = document.getElementById(switches[key]);
@@ -149,16 +209,44 @@ function contactList(s: Library, pop: HTMLDialogElement, contacts: ReturnType<ty
 
 export function actions(s: Library, id: string) {
     const pop = s.popup(s.tr('actions'), 'pmx-tools');
-    const status = links(id);
-    const active = id === s.active;
     const heading = make('h4', 'pmx-person-heading', s.form.user.name);
-    if (active) heading.append(make('span', 'pmx-active', s.tr('active')));
     const manage = make('div', 'pmx-toolgrid');
     const copy = button(s.tr('duplicateAction'), () => { pop.close(); s.manage(id, 'copy'); }, 'duplicate');
     const remove = button(s.tr('remove'), () => { pop.close(); s.manage(id, 'remove'); }, 'trash', 'pmx-danger');
     copy.disabled = remove.disabled = s.dirty;
     manage.append(copy, remove);
+    pop.append(heading, manage);
+    if (s.dirty) pop.append(make('p', 'pmx-muted', s.tr('saveFirst')));
+    pop.append(make('h4', '', s.tr('connections')));
+    const details = make('div');
+    pop.append(details);
+    const draw = () => renderConnections(s, id, pop, heading, manage, details);
+    draw();
+    const update = () => {
+        if (!pop.open) return;
+        const top = pop.scrollTop;
+        const focused = document.activeElement;
+        const inside = pop.contains(focused);
+        // 保留关闭、复制与删除。锁的显示状态和回调必须取自同一份宿主快照。
+        heading.querySelector('.pmx-active')?.remove();
+        for (const control of Array.from(manage.children)) {
+            if (control !== copy && control !== remove) control.remove();
+        }
+        details.replaceChildren();
+        draw();
+        if (inside && !pop.contains(focused)) pop.querySelector('button')?.focus({ preventScroll: true });
+        pop.scrollTop = top;
+    };
+    s.refreshActions = update;
+    pop.addEventListener('close', () => { if (s.refreshActions === update) delete s.refreshActions; }, { once: true });
+    pop.showModal();
+}
+
+function renderConnections(s: Library, id: string, pop: HTMLDialogElement, heading: HTMLElement, manage: HTMLElement, details: HTMLElement) {
+    const status = links(id);
+    const active = id === s.active;
     if (active) {
+        heading.append(make('span', 'pmx-active', s.tr('active')));
         const photo = s.form.art || artwork(id)
             ? button(s.tr('reframe'), () => { pop.close(); void s.openPhoto(); }, 'crop')
             : button(s.tr('originalPhoto'), () => { pop.close(); s.pickPhoto(); }, 'photo');
@@ -169,9 +257,6 @@ export function actions(s: Library, id: string) {
         }
         manage.append(photo, sync);
     }
-    pop.append(heading, manage);
-    if (s.dirty) pop.append(make('p', 'pmx-muted', s.tr('saveFirst')));
-    pop.append(make('h4', '', s.tr('connections')));
     const locks = make('div', 'pmx-locks');
     const lockSet: [Lock, Label, Glyph][] = [
         ['default', 'unsetDefault', 'home'], ['character', 'unsetCharacter', 'user'], ['chat', 'unsetChat', 'chat'],
@@ -184,15 +269,14 @@ export function actions(s: Library, id: string) {
         if (btn.disabled) btn.title = s.tr(active ? 'noChat' : 'toCurrent');
         locks.append(btn);
     }
-    pop.append(locks);
-    if (!active) pop.append(make('p', 'pmx-muted', s.tr('toCurrent')));
-    else if (!status.hasChat) pop.append(make('p', 'pmx-muted', s.tr(status.hasCharacter ? 'syncNeedsChat' : 'noChat')));
-    if (status.contacts.length) pop.append(contactList(s, pop, status.contacts, active));
+    details.append(locks);
+    if (!active) details.append(make('p', 'pmx-muted', s.tr('toCurrent')));
+    else if (!status.hasChat) details.append(make('p', 'pmx-muted', s.tr(status.hasCharacter ? 'syncNeedsChat' : 'noChat')));
+    if (status.contacts.length) details.append(contactList(s, pop, status.contacts, active));
     if (status.contacts.length && connectionConflicts(id, api().powerUserSettings).length) {
-        pop.append(make('p', 'pmx-warning', s.tr('conflictingLinks')));
+        details.append(make('p', 'pmx-warning', s.tr('conflictingLinks')));
     }
-    if (active && status.temporary) pop.append(make('p', 'pmx-warning', s.tr('temporary')));
-    pop.showModal();
+    if (active && status.temporary) details.append(make('p', 'pmx-warning', s.tr('temporary')));
 }
 
 export function bookButton(s: Library, id: string, world: string) {

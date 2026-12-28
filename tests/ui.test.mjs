@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
+import { EventEmitter } from 'node:events';
 import { setImmediate as tick } from 'node:timers/promises';
 import { Library, draft } from '../dist/library.js';
 import { list } from '../dist/host.js';
 import { actions, tools } from '../dist/management.js';
 import { emptyProfile, selectText } from '../dist/profile.js';
 import { editTags } from '../dist/tags.js';
+import { mount, unmount } from '../dist/main.js';
+import { Translations } from '../dist/labels.js';
 
 // Only the tree and event operations used by the panel. No browser, account or server.
 class Control extends EventTarget {
@@ -115,6 +118,211 @@ function setup(t, people = [{}], favorites = []) {
     return { ui, ctx, settings, words, native };
 }
 
+test('legacy avatar extras have a visible review path, explicit confirmation and a clean gallery afterward', async t => {
+    const { ui, ctx, settings } = setup(t, []);
+    const id = 'user-default.png', notes = '<script>private</script>';
+    const art = { key: 'ab'.repeat(16), format: 'png', width: 8, height: 8, crop: { x: 2, y: 1, size: 5 }, scaled: false };
+    settings.personas[id] = 'A';
+    settings.persona_descriptions[id] = { description: 'new' };
+    ctx.extensionSettings.personaManager = { cardInfo: { [id]: { notes, tags: ['old'] } }, illustrations: { [id]: art }, favorites: [id] };
+    let saves = 0;
+    ctx.saveSettingsDebounced = () => { saves++; };
+    ui.modal.append(ui.panel);
+    ui.modal.showModal();
+    ui.active = id;
+    ui.items = list();
+    ui.form = draft(ui.items[0]);
+    ui.draw();
+    assert.equal(ui.form.user.notes, undefined);
+    assert.equal(ui.panel.querySelector('script'), null);
+    assert.ok(ui.panel.querySelectorAll('img').every(img => !img.src?.includes(art.key)));
+    ui.panel.button('reviewExtras').click();
+    let review = ui.modal.querySelector('dialog[open]');
+    assert.equal(review.querySelector('.pmx-read').textContent, notes);
+    assert.equal(review.querySelector('script'), null);
+    assert.equal(review.querySelector('img').src, '/user/images/Persona-Manager/' + art.key + '.png');
+    review.button('attachExtras').click();
+    ui.modal.querySelector('dialog[open]').button('cancel').click();
+    assert.equal(saves, 0);
+    assert.equal(ui.form.user.notes, undefined);
+    tools(ui);
+    ui.modal.querySelector('dialog[open]').button('reviewExtras').click();
+    review = ui.modal.querySelector('dialog[open]');
+    review.button('attachExtras').click();
+    ui.modal.querySelector('dialog[open]').button('attachExtras').click();
+    await tick();
+    assert.equal(saves, 1);
+    assert.equal(ui.form.user.notes, notes);
+    assert.deepEqual(ui.form.user.tags, ['old']);
+    assert.deepEqual([...ui.favorite], [id]);
+    assert.equal(ui.panel.button('reviewExtras'), undefined);
+    assert.equal(ui.alert.textContent, 'extrasRecovered');
+    assert.equal(ui.dirty, false);
+    assert.ok(ui.panel.querySelectorAll('img').some(img => img.src?.includes(art.key)));
+});
+
+test('opening the native drawer supersedes a pending launch without invalidating its entry or a later request', async t => {
+    const { ctx, words } = setup(t, []);
+    ctx.getCurrentLocale = () => 'en';
+    ctx.SlashCommandParser = { commands: { 'persona-get': { callback: () => '' } } };
+    const query = document.querySelector;
+    let pending;
+    t.mock.method(Translations, 'open', () => pending.promise);
+    for (const route of ['stay', 'close', 'reopen']) {
+        let native = false;
+        const hook = new Control('button'), dock = new Control('div');
+        document.querySelector = selector => {
+            if (selector === '#persona-management-button > .drawer-toggle') return hook;
+            if (selector === '#persona-management-button h3') return { parentElement: dock };
+            if (selector === '#PersonaManagement.openDrawer') return native ? dock : null;
+            return query(selector);
+        };
+        const press = (shiftKey = false) => {
+            const event = Object.assign(new Event('click', { cancelable: true }), { shiftKey });
+            if (hook.dispatchEvent(event)) native = !native;
+        };
+        pending = Promise.withResolvers();
+        mount();
+        try {
+            press();
+            await tick();
+            press(true);
+            assert.ok(native);
+            if (route !== 'stay') press();
+            if (route === 'reopen') press();
+            pending.resolve(words);
+            await tick();
+            assert.equal(native, route === 'stay');
+            assert.equal(document.body.querySelectorAll('#pmx-window').length, Number(route === 'reopen'));
+            assert.equal(dock.querySelectorAll('.pmx-entry').length, 1);
+            if (route === 'stay') {
+                dock.button('brand').click();
+                await tick();
+                assert.ok(document.getElementById('pmx-window')?.open);
+            }
+        } finally { unmount(); }
+    }
+});
+
+test('persona changes refresh a live menu, gallery, book and draft buttons without replacing editor inputs', async t => {
+    const { ctx, words } = setup(t, [{ name: '同名', world: 'Atlas' }, { name: '同名', world: 'Sea' }]);
+    let current = '0.png';
+    ctx.chatMetadata = { persona: current };
+    ctx.getCurrentChatId = () => 'chat';
+    ctx.characters = [{ avatar: 'a.png' }];
+    ctx.characterId = 0;
+    ctx.eventTypes = { PERSONA_CHANGED: 'persona' };
+    ctx.eventSource = new EventEmitter();
+    ctx.SlashCommandParser = { commands: { 'persona-get': { callback: () => current } } };
+    const ui = new Library(words, () => {}, () => {});
+    await ui.open();
+    const search = ui.panel.querySelector('.pmx-find').querySelector('input');
+    search.typeText('同名');
+    await tick();
+    const form = ui.form, area = ui.panel.querySelector('#pmx-description');
+    const scroll = ui.panel.querySelector('.pmx-scroll'), items = ui.panel.querySelector('.pmx-items');
+    const [first, second] = items.querySelectorAll('.pmx-tile');
+    const active = node => node.querySelector('.pmx-switch').disabled;
+    const label = node => node.querySelector('.pmx-tile-body').attrs['aria-label'];
+    area.typeText('未保存内容');
+    area.selectionStart = 1;
+    area.selectionEnd = 4;
+    area.scrollTop = 8;
+    scroll.scrollTop = 57;
+    items.scrollTop = 73;
+    area.focus();
+    const change = async id => {
+        current = ctx.chatMetadata.persona = id;
+        ctx.eventSource.emit('persona', id);
+        await tick();
+    };
+    assert.ok(ui.panel.button('editBook'));
+    await change('1.png');
+    assert.ok(document.activeElement === area);
+    assert.ok(!active(first) && active(second) && first.matches('.is-selected'));
+    assert.ok(second.matches('.is-active') && !first.matches('.is-active'));
+    assert.match(label(second), /#2.*active$/);
+    assert.doesNotMatch(label(first), /active$/);
+    assert.equal(ui.panel.button('editBook'), undefined);
+    assert.equal(ui.panel.querySelector('[data-use]').title, 'saveUse');
+    assert.equal(ui.panel.querySelector('.pmx-active'), null);
+    actions(ui, form.id);
+    const menu = ui.modal.querySelector('dialog[open]');
+    const close = menu.button('close');
+    menu.scrollTop = 19;
+    close.focus();
+    await change('0.png');
+    assert.ok(menu.querySelector('.pmx-active') && ui.panel.querySelector('.pmx-active'));
+    assert.ok(!menu.button('unsetChat').disabled && menu.button('sync'));
+    assert.ok(ui.panel.button('editBook') && !ui.panel.querySelector('[data-use]'));
+    await change('1.png');
+    assert.ok(menu.open && !menu.querySelector('.pmx-active') && !menu.button('sync'));
+    assert.ok(menu.querySelector('.pmx-locks').querySelectorAll('button').every(btn => btn.disabled));
+    assert.ok(document.activeElement === close);
+    assert.equal(menu.scrollTop, 19);
+    assert.ok(ui.form === form && ui.dirty && ui.form.id === '0.png');
+    assert.ok(area === ui.panel.querySelector('#pmx-description') && items === ui.panel.querySelector('.pmx-items'));
+    assert.deepEqual([area.value, area.selectionStart, area.selectionEnd, area.scrollTop], ['未保存内容', 1, 4, 8]);
+    assert.deepEqual([scroll.scrollTop, items.scrollTop, search.value, ui.filter], [57, 73, '同名', '同名']);
+    menu.close();
+    assert.equal(ui.refreshActions, undefined);
+    ui.modal.close();
+    assert.equal(ctx.eventSource.listenerCount('persona'), 0);
+});
+
+test('initial, out-of-order and closed-window identity queries cannot overwrite a newer selection', async t => {
+    const { ctx, words } = setup(t, [{}, {}, {}]);
+    ctx.eventTypes = { PERSONA_CHANGED: 'persona' };
+    ctx.eventSource = new EventEmitter();
+    const initial = Promise.withResolvers(), delayed = Promise.withResolvers(), closed = Promise.withResolvers();
+    let current = initial.promise;
+    ctx.SlashCommandParser = { commands: { 'persona-get': { callback: () => current } } };
+    const ui = new Library(words, () => {}, () => {});
+    const started = ui.open();
+    const notify = value => { current = value; ctx.eventSource.emit('persona', 'stale.png'); };
+    notify('1.png');
+    await tick();
+    initial.resolve('0.png');
+    await started;
+    assert.equal(ui.form.id, '1.png');
+    notify(delayed.promise);
+    notify('2.png');
+    await tick();
+    delayed.resolve('0.png');
+    await tick();
+    assert.equal(ui.active, '2.png');
+    assert.equal(ui.form.id, '1.png');
+    notify(closed.promise);
+    ui.modal.close();
+    closed.resolve('0.png');
+    await tick();
+    assert.equal(ui.active, '2.png');
+    assert.equal(ctx.eventSource.listenerCount('persona'), 0);
+});
+
+test('a closed panel releases file drops and identity events before a delayed close notification', async t => {
+    const { ctx, words } = setup(t, [{}]);
+    ctx.eventTypes = { PERSONA_CHANGED: 'persona' };
+    ctx.eventSource = new EventEmitter();
+    ctx.SlashCommandParser = { commands: { 'persona-get': { callback: () => '0.png' } } };
+    const ui = new Library(words, () => {}, () => {});
+    let releases = 0;
+    ui.releasePhoto = () => { releases++; };
+    await ui.open();
+    const drag = () => window.dispatchEvent(Object.assign(new Event('dragover', { cancelable: true }),
+        { dataTransfer: { types: ['Files'] } }));
+    assert.equal(drag(), false);
+    ui.modal.onbeforetoggle?.({ newState: 'closed' });
+    ui.modal.open = false;
+    assert.equal(drag(), true);
+    await tick();
+    assert.equal(ctx.eventSource.listenerCount('persona'), 0);
+    assert.equal(document.getElementById('pmx-window'), null);
+    assert.equal(releases, 1);
+    ui.modal.onclose?.();
+    assert.equal(releases, 1);
+});
+
 test('a stale gallery cannot switch to an overwritten record even if its text matches', async t => {
     const { ui, settings } = setup(t, [{}, {}]);
     ui.items = list();
@@ -143,6 +351,122 @@ test('an open export dialog cannot combine an old profile with a replacement por
     assert.equal(reads, 0);
     assert.equal(ui.alert.textContent, 'stalePersona');
     assert.equal(ui.form.user.body, 'replacement');
+});
+
+test('an avatar change blocks ordinary portrait delivery, other personas and cancellation leave no listeners', async t => {
+    const { ui, ctx } = setup(t);
+    ctx.eventTypes = { PERSONA_UPDATED: 'update', PERSONA_DELETED: 'delete', PERSONA_CREATED: 'create' };
+    const events = ctx.eventSource = new EventEmitter();
+    let reads = 0, delivered = 0;
+    ui.read = async () => {
+        reads++;
+        events.emit('update', ui.form.id);
+        return { png: new Blob() };
+    };
+    ctx.characterCards = { import: async () => { delivered++; return ['ok']; } };
+    ui.export();
+    assert.equal(events.listenerCount('update'), 1);
+    ui.modal.querySelector('.pmx-export').close();
+    assert.deepEqual(events.eventNames(), []);
+    ui.export();
+    events.emit('update', ui.form.id);
+    ui.modal.querySelector('.pmx-export').button('download').click();
+    await tick();
+    assert.equal(ui.alert.textContent, 'stalePortrait');
+    assert.equal(reads, 0);
+    assert.deepEqual(events.eventNames(), []);
+    ui.export();
+    events.emit('delete', { avatarId: 'unrelated.png' });
+    ui.modal.querySelector('.pmx-export').button('toLibrary').click();
+    await tick();
+    assert.equal(reads, 1);
+    assert.equal(delivered, 0);
+    assert.equal(ui.alert.textContent, 'stalePortrait');
+    assert.deepEqual(events.eventNames(), []);
+    ui.export();
+    ui.abort.abort();
+    assert.deepEqual(events.eventNames(), []);
+});
+
+test('a body change during the image read reports the actual conflict before the picture warning', async t => {
+    const { ui, ctx, settings } = setup(t);
+    const task = ui.task.bind(ui);
+    let finished;
+    ui.task = fn => finished = task(fn);
+    ctx.eventTypes = { PERSONA_UPDATED: 'update' };
+    ctx.eventSource = new EventEmitter();
+    t.mock.method(globalThis, 'fetch', async () => {
+        settings.persona_descriptions[ui.form.id].description = 'another version';
+        ctx.eventSource.emit('update', ui.form.id);
+        return new Response(new Blob(['unused'], { type: 'image/png' }));
+    });
+    ui.export();
+    ui.modal.querySelector('.pmx-export').button('download').click();
+    await finished;
+    assert.equal(ui.form.user.body, 'another version');
+    assert.equal(ui.alert.textContent, 'stalePersona');
+    assert.deepEqual(ctx.eventSource.eventNames(), []);
+});
+
+test('a cancelled export cannot redraw the next draft if the portrait arrives late', async t => {
+    const { ui, ctx } = setup(t, [{}, {}]);
+    ctx.eventTypes = { PERSONA_UPDATED: 'changed' };
+    ctx.eventSource = new EventEmitter();
+    const response = Promise.withResolvers();
+    let signal;
+    t.mock.method(globalThis, 'fetch', (url, options) => {
+        assert(url.includes('0.png'));
+        signal = options.signal;
+        return response.promise;
+    });
+    ui.export();
+    ui.modal.querySelector('.pmx-export').button('download').click();
+    await tick();
+    ctx.eventSource.emit('changed', '0.png');
+    ui.close();
+    await tick();
+    assert(signal.aborted && !ui.loading);
+    assert.equal(ctx.eventSource.listenerCount('changed'), 0);
+    ui.select(ui.items[1]);
+    const box = ui.panel.querySelector('#pmx-description');
+    box.typeText('B partial draft');
+    box.focus();
+    Object.assign(box, { selectionStart: 3, selectionEnd: 7, scrollTop: 87 });
+    response.resolve(new Response('late', { headers: { 'Content-Length': '4' } }));
+    await tick();
+    assert.equal(ui.panel.querySelector('#pmx-description'), box);
+    assert.equal(document.activeElement, box);
+    assert.deepEqual([box.selectionStart, box.selectionEnd, box.scrollTop], [3, 7, 87]);
+    assert.equal(ui.form.user.body, 'B partial draft');
+});
+
+test('a change in validity alone invalidates an open export', async t => {
+    const { ui, settings } = setup(t, [{ title: '12' }]);
+    const desc = settings.persona_descriptions[ui.form.id];
+    desc.title = '12';
+    ui.export();
+    desc.title = 12;
+    ui.modal.querySelector('.pmx-export').button('download').click();
+    await tick();
+    assert.equal(ui.alert.textContent, 'stalePersona');
+    assert.equal(ui.form.base.invalid, true);
+    ui.export();
+    assert.equal(ui.alert.textContent, 'invalidProfile');
+});
+
+test('a successful import dismisses only the previous failure of the same kind', async t => {
+    const { ui } = setup(t);
+    const fail = async () => { throw Error('noCard'); };
+    await ui.task(fail, 'card');
+    assert.equal(ui.alert.textContent, 'noCard');
+    await ui.task(async () => {}, 'book');
+    assert.equal(ui.alert.hidden, false);
+    await ui.task(async () => {}, 'card');
+    assert.equal(ui.alert.hidden, true);
+    await ui.task(fail, 'book');
+    await ui.task(async () => ui.note('new message'), 'book');
+    assert.equal(ui.alert.hidden, false);
+    assert.equal(ui.alert.textContent, 'new message');
 });
 
 test('removing tags preserves typed text and rechecks capacity before applying a batch', t => {
@@ -194,6 +518,38 @@ test('removing a tag searched by full or partial text consumes the query without
     pop.button('apply').click();
     assert.deepEqual(ui.form.user.tags, ['keep']);
     assert.deepEqual(ui.items[0].user.tags, ['雨伞', 'A,B', 'Café', 'keep']);
+});
+
+test('removing a selected tag excludes all equivalent pending entries without dropping other or partial tags', t => {
+    const { ui } = setup(t);
+    for (const [name, typed, pending, expected] of [
+        ['雨伞', '雨伞,', '', []],
+        ['雨伞', '雨伞，雪', '雪', ['雪']],
+        ['雨伞', '雪,雨伞', '雪', ['雪']],
+        ['雨伞', '雨,雪', '雨,雪', ['雨', '雪']],
+        ['Café', '茶，cafe\u0301，花, CAFÉ，雨', '茶，花，雨', ['茶', '花', '雨']],
+        ['A,B', 'a,b', '', []],
+    ]) {
+        ui.form.user.tags = [name];
+        editTags(ui, false, () => {});
+        const pop = ui.modal.querySelector('.pmx-tag-dialog'), input = pop.querySelector('input');
+        input.typeText(typed);
+        pop.querySelector('.pmx-tag-chosen').click();
+        assert.equal(input.value, pending);
+        pop.button('apply').click();
+        assert.deepEqual(ui.form.user.tags ?? [], expected);
+    }
+    const rest = Array.from({ length: 127 }, (_, i) => 't' + i);
+    ui.form.user.tags = ['雨伞', ...rest];
+    editTags(ui, false, () => {});
+    const pop = ui.modal.querySelector('.pmx-tag-dialog');
+    pop.querySelector('input').typeText('雨伞，雪');
+    pop.button('addTag').click();
+    assert.equal(pop.querySelector('.pmx-warning').hidden, false);
+    pop.querySelector('.pmx-tag-chosen').click();
+    assert.equal(pop.querySelector('.pmx-warning').hidden, true);
+    pop.button('apply').click();
+    assert.deepEqual(ui.form.user.tags, [...rest, '雪']);
 });
 
 test('tag toggles reuse untouched controls and update multi-select and untagged state', t => {
@@ -444,6 +800,44 @@ test('a stale tile cannot favorite a replacement or a deleted persona', t => {
         assert.deepEqual(ctx.extensionSettings.personaManager.favorites, []);
         assert.equal(ui.alert.textContent, 'stalePersona');
     }
+});
+
+test('loading more characters passes focus only from the removed button and keeps shortcuts in the picker', async t => {
+    const { ui, ctx } = setup(t, []);
+    ctx.SlashCommandParser = { commands: { 'persona-get': { callback: () => '' } } };
+    await ui.open();
+    ctx.characters = Array.from({ length: 61 }, (_, i) => ({ avatar: i + '.png', name: 'Person ' + i }));
+    await ui.openDirectory();
+    const pop = ui.modal.querySelector('.pmx-directory'), panel = pop.querySelector('.pmx-characters');
+    const search = pop.querySelector('input');
+    panel.scrollTop = 88;
+    for (const index of [30, 60]) {
+        const more = pop.button('more');
+        more.focus();
+        more.click();
+        assert.ok(document.activeElement === panel.querySelectorAll('.pmx-character')[index]);
+        assert.equal(panel.scrollTop, 88);
+        for (const [modifiers, blocked] of [
+            [{ ctrlKey: true }, true], [{ altKey: true }, true], [{ metaKey: true }, true],
+            [{ ctrlKey: true, isComposing: true }, false], [{ ctrlKey: true, keyCode: 229 }, false], [{}, false],
+        ]) {
+            const event = { key: 'Enter', target: document.activeElement, ...modifiers, defaultPrevented: false,
+                preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; } };
+            pop.onkeydown(event);
+            ui.modal.onkeydown(event);
+            assert.equal(event.defaultPrevented, blocked);
+            assert.ok(event.stopped);
+        }
+    }
+    assert.equal(pop.button('more'), undefined);
+    search.focus();
+    search.typeText('Person');
+    pop.button('more').click();
+    assert.ok(document.activeElement === search);
+    assert.equal(panel.scrollTop, 0);
+    assert.equal(search.value, 'Person');
+    pop.close();
+    ui.modal.close();
 });
 
 test('the character picker matches either Unicode spelling without renaming the source file', async t => {

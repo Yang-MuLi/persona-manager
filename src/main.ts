@@ -1,9 +1,9 @@
 import { button } from './dom.js';
-import { watchConnections } from './connections.js';
+import { clearExtras, verifyOwner, watchConnections } from './connections.js';
 import { Translations } from './labels.js';
 
 let drawerEntry: HTMLButtonElement | undefined;
-let opening = false;
+let opening: symbol | undefined;
 let revision = 0;
 let bypass = false;
 let hook: HTMLElement | null = null;
@@ -28,24 +28,29 @@ function nativePanel() {
 
 async function launch() {
     if (opening || document.getElementById('pmx-window')) return;
-    opening = true;
-    const version = revision;
+    const request = Symbol();
+    opening = request;
     try {
         const [{ openLibrary }, words] = await Promise.all([import('./library.js'), translations()]);
-        if (version !== revision) return;
+        if (opening !== request) return;
         if (!drawerEntry?.isConnected) refresh(words);
         await openLibrary(words, () => refresh(words), nativePanel);
     } catch (e) {
-        if (version !== revision) return;
+        if (opening !== request) return;
         console.error('[Persona Manager]', e instanceof Error ? e.name : 'Load error');
         // 版本不匹配或模块加载失败时，原有设置依然可用。
         document.querySelector<HTMLDialogElement>('#pmx-window')?.close();
         nativePanel();
-    } finally { if (version === revision) opening = false; }
+    } finally { if (opening === request) opening = undefined; }
 }
 
 function intercept(event: MouseEvent) {
-    if (bypass || event.shiftKey || document.querySelector('#PersonaManagement.openDrawer')) return;
+    if (bypass) return;
+    if (event.shiftKey || document.querySelector('#PersonaManagement.openDrawer')) {
+        // 后一次操作交给原版。只取消这次打开，保留语言包及抽屉里的管理器入口。
+        opening = undefined;
+        return;
+    }
     const host = window.SillyTavern.getContext();
     if (!host.SlashCommandParser?.commands?.['persona-get'] || !host.powerUserSettings?.personas) return;
     event.preventDefault();
@@ -81,21 +86,21 @@ export function watchArtwork() {
             try { await (await import('./host.js')).refreshConverted(to); }
             catch { /* 无法核对当前身份时，保留原生状态。 */ }
         }
-        const prefs = window.SillyTavern.getContext().extensionSettings?.personaManager;
-        const touches = (map?: object) => map && (Object.hasOwn(map, to) || (from && Object.hasOwn(map, from)));
-        // 原版删除和复用文件名时，收藏不能跟到另一个人设上。没有旧收藏就不写设置。
-        if (Array.isArray(prefs?.favorites) && prefs.favorites.includes(to)) {
-            try { (await import('./host.js')).forgetFavorite(to); }
-            catch { /* 继续清理独立的附注和立绘。 */ }
-        }
-        if (touches(prefs?.cardInfo)) {
+        const ctx = window.SillyTavern.getContext();
+        try { clearExtras(ctx, to); }
+        catch { /* 不能保存设置时，仍让酒馆完成原生操作。 */ }
+        if (!from) return;
+        try { verifyOwner(ctx, from); }
+        catch { return; } // 身份无法核对时跳过复制附加资料。
+        const prefs = ctx.extensionSettings?.personaManager;
+        if (prefs?.cardInfo && Object.hasOwn(prefs.cardInfo, from)) {
             try { (await import('./host.js')).syncCardInfo(to, from); }
             catch { /* 附注同步失败时仍允许酒馆完成操作和立绘同步。 */ }
         }
-        if (!touches(prefs?.illustrations)) return;
+        if (!prefs?.illustrations || !Object.hasOwn(prefs.illustrations, from)) return;
         try {
             const { artwork, linkArtwork } = await import('./art.js');
-            linkArtwork(to, from ? artwork(from) : undefined);
+            linkArtwork(to, artwork(from));
         } catch { /* 不打断酒馆原生的创建、删除操作。 */ }
     };
     const onCreate = (data: unknown) => sync(data, true);
@@ -151,7 +156,7 @@ export function unmount() {
     stopArtworkSync?.();
     stopArtworkSync = undefined;
     languages = undefined;
-    opening = false;
+    opening = undefined;
     hook?.removeEventListener('click', intercept, true);
     hook = null;
     document.querySelector<HTMLDialogElement>('#pmx-window')?.close();

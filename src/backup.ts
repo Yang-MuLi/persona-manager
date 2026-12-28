@@ -1,6 +1,7 @@
 import { artwork, exportArt, readArtwork, sameArt } from './art.js';
 import { button, downloadFile, make } from './dom.js';
-import { api, getItem, list, loadPortrait, portrait, readBook, sameNameNumbers, sameProfile, type Item } from './host.js';
+import { api, getItem, linkedPreferences, list, loadPortrait, portrait, readBook, sameNameNumbers, sameProfile, type Item } from './host.js';
+import { pendingExtras } from './connections.js';
 import { boundedRead, imageBatch } from './jobs.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
@@ -8,7 +9,7 @@ import type { Book } from './lore.js';
 import { fileLabel } from './profile.js';
 import { PngArchive } from './zip.js';
 
-type Issue = { index: number; name: string; number: string | undefined; title: string; world: string; code: Label; reason?: unknown };
+type Issue = { index: number; name: string; number: string | undefined; title: string; world: string; filename?: string; code: Label; reason?: unknown };
 type Progress = (index: number, total: number, name: string) => void;
 type CheckProgress = (done: number, total: number) => void;
 type Host = ReturnType<typeof api>;
@@ -17,9 +18,21 @@ function check(signal: AbortSignal) {
     if (signal.aborted) throw new Error('cancel');
 }
 
+// 只比较要写进卡片的规范化内容。局域网 HTTP 通常没有 Web Crypto，酒馆也自带 SHA-256。
+async function bookDigest(book: Book) {
+    const text = JSON.stringify(book);
+    if (globalThis.crypto?.subtle) {
+        try {
+            const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+            return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
+        } catch { /* 浏览器拒绝时再试酒馆的库。 */ }
+    }
+    return window.SillyTavern.libs?.sha256?.(text) ?? '';
+}
+
 // 空引用和失效引用要分开。后者仍然可以用头像备份，但要给出缺少原图的提示。
 function source(id: string, host: Host) {
-    const refs = host.extensionSettings.personaManager?.illustrations;
+    const refs = linkedPreferences(id, host).illustrations;
     if (refs && Object.hasOwn(refs, id)) return artwork(id, refs) ?? null;
 }
 
@@ -87,9 +100,17 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
     const host = api();
     // 保存取景数值的副本。即使宿主原地修改 crop，也不能把新图配上旧人设。
     const originals = new Map<string, ReturnType<typeof source>>();
-    for (const { id } of items) {
+    // 只有 A、B、A 这样的间隔引用可能重读。连续共用一本书时沿用最近一份，连摘要也不用算。
+    const books = new Set<string>();
+    const digests = new Map<string, string | null>();
+    let previous = '';
+    for (const { id, world } of items) {
         const art = source(id, host);
         originals.set(id, art && { ...art, crop: { ...art.crop } });
+        if (!world || world === previous) continue;
+        if (books.has(world)) digests.set(world, null);
+        books.add(world);
+        previous = world;
     }
     const archive = new PngArchive();
     const batch = imageBatch();
@@ -99,7 +120,6 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
     // 连续副本常共用图片和世界书。仅缓存上一份，不让整本卡册的原件常驻内存。
     let lastArt: { key: string; format: string; image: Blob } | undefined;
     let lastBook: Book | undefined;
-    const books = new Set(items.map(item => item.world).filter(Boolean));
     const included = new Set<string>();
     const event = host.eventTypes?.WORLDINFO_UPDATED;
     const personaEvents = ['PERSONA_UPDATED', 'PERSONA_RENAMED', 'PERSONA_CREATED', 'PERSONA_DELETED']
@@ -130,9 +150,9 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
             if (changed) throw new Error('backupChanged');
             const { id, user, world } = item;
             // 总进度和卡册里的同名序号含义不同。只有遇到问题才为整册建立同名索引。
-            const report = (code: Label, reason?: unknown) => issues.push({
+            const report = (code: Label, filename?: string, reason?: unknown) => issues.push({
                 index: index + 1, name: user.name, number: (numbers ??= sameNameNumbers(items)).get(id),
-                title: user.title, world, code, reason,
+                title: user.title, world, code, reason, ...(filename && { filename }),
             });
             progress(index + 1, items.length, user.name);
             check(signal);
@@ -156,6 +176,15 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
                             book = await pending;
                             pending = undefined;
                             check(local);
+                            const before = digests.get(world);
+                            if (book && before !== undefined) {
+                                const digest = await bookDigest(book).catch(() => '');
+                                check(local);
+                                // null 表示尚未读过。缺书照常给部分备份提示，只有重读时才要求能核对。
+                                if (before === null) digests.set(world, digest);
+                                else if (!before || !digest) throw new Error('backupBookCheckFailed');
+                                else if (digest !== before) throw new Error('backupChanged');
+                            }
                             if (book) lastBook = book;
                             else warnings.unshift('backupNoBook');
                         }
@@ -200,17 +229,17 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
                 check(signal);
                 verify(item);
                 if (result.crc32 === undefined) throw new Error('workerFail');
-                archive.add(fileLabel(user.name), result.png, result.crc32);
+                const filename = archive.add(fileLabel(user.name), result.png, result.crc32);
                 if (version) versions.push(version);
                 if (world && !warnings.includes('backupNoBook')) included.add(world);
                 count++;
-                for (const code of warnings) report(code);
+                for (const code of warnings) report(code, filename);
             } catch (reason) {
                 // 一张图也没读到时不会走到 encode，及时收回还在等响应的读书请求。
                 control.abort();
                 check(signal);
-                if (reason instanceof Error && ['archiveLimit', 'workerFail', 'backupChanged'].includes(reason.message)) throw reason;
-                report('backupSkipped', reason);
+                if (reason instanceof Error && ['archiveLimit', 'workerFail', 'backupChanged', 'backupBookCheckFailed'].includes(reason.message)) throw reason;
+                report('backupSkipped', undefined, reason);
             } finally {
                 signal.removeEventListener('abort', cancel);
             }
@@ -239,6 +268,9 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
             const names = new Set(current.getWorldInfoNames());
             for (const world of included) if (!names.has(world)) throw new Error('backupChanged');
         }
+        // 待核对资料可能已经没有对应的原生卡。只报旧文件名，不把附注或立绘混进新卡的 PNG。
+        const pending = new Set(pendingExtras(current).filter(({ entry }) => entry.cardInfo || entry.illustration).map(row => row.id));
+        for (const id of pending) issues.push({ index: 0, name: id, number: undefined, title: '', world: '', code: 'backupUnlinked' });
         return { blob: count ? archive.finish() : null, issues, count, total: items.length };
     } finally {
         batch.close();
@@ -290,9 +322,11 @@ export async function downloadBackup(s: Library) {
         meter.remove();
         status.textContent = s.tr('backupIssues') + ' · ' + count + ' / ' + total + ' PNG';
         const details = make('ul', 'pmx-backup-issues');
-        for (const { name, number, title, world, code, reason } of issues) {
+        for (const { index, name, number, title, world, filename, code, reason } of issues) {
             const error = reason ? ' ' + s.words.readable(reason) : '';
-            const card = [name.trim() || s.tr('untitled'), number, title.trim(), world && s.tr('book') + ' ' + world];
+            const card = [index && s.tr('backupIndex') + ' ' + index, name.trim() || s.tr('untitled'), number,
+                title.trim() && s.tr('title') + ' ' + title.trim(), world && s.tr('book') + ' ' + world,
+                filename && s.tr('backupFile') + ' ' + filename];
             details.append(make('li', '', card.filter(Boolean).join(' · ') + ' · ' + s.tr(code) + error));
         }
         actions.before(details);
