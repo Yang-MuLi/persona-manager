@@ -18,6 +18,15 @@ button.pmx-entry:hover, button.pmx-entry:focus-visible {
 }
 #leftSendForm button.pmx-quick:hover { opacity: 1; }
 
+/* 酒馆会把提示容器移进最上层对话框。成功提示让开工具栏，警告和错误仍可点击。 */
+#pmx-window #toast-container.toast-top-center > .toast-success {
+    pointer-events: none;
+}
+#pmx-window #toast-container.toast-top-center:has(> .toast-success):not(:has(> :not(.toast-success))) {
+    top: max(80px, calc(50dvh - 298px));
+    pointer-events: none;
+}
+
 #pmx-window {
     /* 酒馆会实时更新这些变量。不要把打开窗口时的颜色缓存到脚本里。 */
     --pmx-room: var(--SmartThemeBlurTintColor, Canvas);
