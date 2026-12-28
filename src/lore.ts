@@ -56,6 +56,23 @@ function isNativeRow(e: Row, keyed: boolean) {
     return natural(e.position) && (keyed || natural(e.uid));
 }
 
+function sameWords(old: unknown, current: string[]) {
+    if (old == null || (typeof old === 'string' && !old.trim())) return !current.length;
+    if (typeof old === 'string') return current.length === 1 && old === current[0];
+    return Array.isArray(old) && old.length === current.length && old.every((word, i) => word === current[i]);
+}
+
+function sameEntry(old: Row, current: Row, keys: string[], secondary: string[]) {
+    // 1.20.1 的原生模板带 addMemo，转换自卡片的条目还必带 extensions。
+    // 外部直接替换可能留下同 uid 的副本。先排除新建条目，连空白条目也能区分。
+    if (Object.hasOwn(current, 'addMemo') && !Object.hasOwn(current, 'extensions')) return false;
+    // 原生编辑器按 uid 同步和删除副本。旧书只有 id，删除后仍会残留旧副本，
+    // 这时仅在正文、备忘和两组关键词都没变时才沿用副本里的额外信息。
+    if (old.uid !== undefined) return old.uid === current.uid;
+    return old.content === current.content && label(old.comment) === label(current.comment) &&
+        sameWords(old.keys, keys) && sameWords(old.secondary_keys, secondary);
+}
+
 function normalizeEntry(e: Row, id: number, native: boolean, original?: Row) {
     if (typeof e.content !== 'string') throw new Error('badBook');
     const source = native ? e : row(e.extensions);
@@ -76,13 +93,14 @@ function normalizeEntry(e: Row, id: number, native: boolean, original?: Row) {
     if (typeof e.case_sensitive === 'boolean') extensions.case_sensitive ??= e.case_sensitive;
     if (natural(e.selectiveLogic) && e.selectiveLogic <= 3) extensions.selectiveLogic ??= e.selectiveLogic;
     const after = native ? Number(extensions.position ?? 0) > 0 : e.position === 'after_char' || extensions.position === 1;
-    // 酒馆没有单独的条目名与 priority 控件。仅从同 ID 的原始条目读取这两项，
-    // 正文、触发条件、启用状态始终取自现在的条目。
-    const name = label(e.name) || label(original?.name);
-    const priority = e.priority ?? original?.priority;
+    const keys = words(native ? e.key ?? e.keys : e.keys ?? e.key);
+    const secondary_keys = words(native ? e.keysecondary ?? e.secondary_keys : e.secondary_keys ?? e.keysecondary);
+    // 酒馆没有单独的条目名与 priority 控件。只补齐缺少的这两项，其他字段始终取当前值。
+    const previous = original && sameEntry(original, e, keys, secondary_keys) ? original : undefined;
+    const name = label(Object.hasOwn(e, 'name') ? e.name : previous?.name);
+    const priority = Object.hasOwn(e, 'priority') ? e.priority : previous?.priority;
     return {
-        id, keys: words(native ? e.key ?? e.keys : e.keys ?? e.key),
-        secondary_keys: words(native ? e.keysecondary ?? e.secondary_keys : e.secondary_keys ?? e.keysecondary),
+        id, keys, secondary_keys,
         ...(name ? { name } : {}),
         ...(typeof priority === 'number' && Number.isFinite(priority) ? { priority } : {}),
         comment: label(e.comment) || label(e.name), content: e.content, constant: e.constant === true,
@@ -115,11 +133,12 @@ export function normalizeBook(data: unknown, fallback: string): Book {
     if (items.length > 5000) throw new Error('tooMuchText');
     const name = label(raw.name).trim() || fallback;
     const original = keyed ? row(raw.originalData) : {};
-    const metadata = new Map<number, Row>();
+    const metadata = new Map<number, Row | undefined>();
     if (Array.isArray(original.entries) && original.entries.length <= 5000) {
         for (const previous of original.entries) {
             const old = row(previous);
-            if (natural(old.id)) metadata.set(old.id, old);
+            // 同一个编号有多份副本时，无法确认哪一份属于现在的条目。
+            if (natural(old.id)) metadata.set(old.id, metadata.has(old.id) ? undefined : old);
         }
     }
     // 酒馆按数字 UID 存储条目。保持有效 ID，重复或非数字的 ID 另行分配，避免后一个覆盖前一个。

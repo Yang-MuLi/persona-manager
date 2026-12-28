@@ -452,8 +452,8 @@ test('new lorebooks refresh names and save an independent copy before announcing
         assert.deepEqual(init.headers, host.getRequestHeaders());
         assert.equal(name, book.name + ' (3)');
         assert.equal(data.converted, name);
-        assert.deepEqual(data.entries, book.entries.map(e => ({ ...e, characterFilter:[] })));
-        assert.equal(book.entries.some(e => 'characterFilter' in e),false);
+        assert.deepEqual(data.entries, book.entries.map(e => ({ ...e, uid: e.id, characterFilter: [] })));
+        assert.equal(book.entries.some(e => 'characterFilter' in e || 'uid' in e), false);
         assert.equal(events.length, 0);
         state.books.push(name);
         return Response.json({ ok: true });
@@ -468,6 +468,44 @@ test('new lorebooks refresh names and save an independent copy before announcing
     assert.equal(linked.name, savedName);
     assert.equal(linked.entries[0].content, native.entries[4].content);
     await assert.rejects(readBook('Missing'), { message: 'missingBook' });
+});
+
+test('native deletion can remove the correct original before reusing its UID', async t => {
+    const { host, state } = setup(t);
+    const book = normalizeBook({ entries: [
+        { id: 8, name: '面包', priority: 6, content: '预热' },
+        { id: 0, name: '生日会', priority: 88, content: '蛋糕' },
+    ] }, '厨房');
+    let stored;
+    host.convertCharacterBook = source => ({
+        originalData: source,
+        entries: Object.fromEntries(source.entries.map(e => [e.id, { uid: e.id, key: e.keys, content: e.content }])),
+    });
+    state.request = (url, init) => {
+        if (url === '/api/settings/get') return Response.json({ world_names: [] });
+        const { name, data } = JSON.parse(init.body);
+        state.books.push(name);
+        stored = data;
+        return Response.json({ ok: true });
+    };
+    host.loadWorldInfo = async () => structuredClone(stored);
+    const name = await bindNewBook(book);
+    const originals = stored.originalData.entries;
+    assert.deepEqual(originals.map(e => e.uid), [8, 0]);
+    assert.equal((await readBook(name)).entries[0].name, '生日会');
+    delete stored.entries[0];
+    const index = originals.findIndex(e => e.uid === 0);
+    assert.equal(index, 1);
+    originals.splice(index, 1);
+    stored.entries[0] = { uid: 0, comment: '煮粥', key: ['小米'], content: '小米熬粥。' };
+    const [fresh, kept] = (await readBook(name)).entries;
+    assert.equal(fresh.content, '小米熬粥。');
+    assert.equal(fresh.name, undefined);
+    assert.equal(fresh.priority, undefined);
+    assert.equal(kept.name, '面包');
+    assert.equal(kept.priority, 6);
+    assert.equal('uid' in kept, false);
+    assert.equal(book.entries.some(e => 'uid' in e), false);
 });
 
 test('network, server, malformed or unconfirmed saves do not announce a successful book', async t => {
@@ -601,6 +639,36 @@ test('read timeout aborts fetch operations and clears its timer on both fast and
     await boundedRead(completed,async () => 1);
     t.mock.timers.tick(30001);
     assert.equal(completed.signal.aborted,false);
+});
+
+test('saving a filtered existing persona preserves its search, stars, tag intersection and page', async t => {
+    const { host, on } = setup(t);
+    const { Library, draft } = await import('../dist/library.js');
+    const { textReader } = await import('../dist/views.js');
+    const desc = host.powerUserSettings.persona_descriptions[first];
+    desc.description = 'a\r\nb';
+    const item = list()[0];
+    const form = draft(item);
+    form.user.body = textReader(form.user.body)('a\nb');
+    form.user.title = 'Updated';
+    on('update', args => {
+        assert.deepEqual(args, { persona: first, title: 'Updated' });
+        desc.title = args.title;
+        return first;
+    });
+    let pending, painted;
+    const app = {
+        form, task(action) { pending = action(); }, items: [item], dirty: true, abort: new AbortController(),
+        filter: 'Alex', starred: true, tagFilter: ['Blue', 'Sea'], page: 2,
+        releasePhoto() {}, draw(...args) { painted = args; }, tr: s => s, note() {},
+    };
+    Library.prototype.save.call(app, false);
+    await pending;
+    assert.deepEqual(painted, [true, first]);
+    assert.deepEqual([app.filter, app.starred, app.tagFilter, app.page], ['Alex', true, ['Blue', 'Sea'], 2]);
+    assert.equal(app.form.user.title, 'Updated');
+    assert.equal(app.form.user.body, 'a\r\nb');
+    assert.equal(app.dirty, false);
 });
 
 test('a confirmed book write survives a failed refresh, retry only refreshes and binds once', async t => {

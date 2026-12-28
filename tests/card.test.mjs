@@ -78,6 +78,21 @@ test('legacy and nested cards resolve metadata without reviving explicitly clear
     }
 });
 
+test('legacy tag strings use typed delimiters while commas in tag arrays stay literal', () => {
+    const input = ' 航海，地图,旧港，,\r\n航海\n Cafe\u0301，Café，';
+    for (const source of [{ name: 'A', tags: input }, { data: { name: 'A', tags: input } },
+        { spec: 'chara_card_v3', data: { name: 'A' }, tags: input }]) {
+        const result = extract(source);
+        assert.equal(result.extrasLimited, undefined);
+        assert.deepEqual(result.profile.tags, ['航海', '地图', '旧港', 'Café']);
+        assert.deepEqual(extract(forCharacter(result.profile)).profile.tags, result.profile.tags);
+    }
+    const tags = ['航海，地图', 'City, coast', '旧港'];
+    assert.deepEqual(cardExtras(null, tags), { tags });
+    const many = Array.from({ length: tagsLimit + 1 }, (_, i) => String(i));
+    assert.deepEqual(cardExtras(null, many.join('，')), { tags: many.slice(0, tagsLimit), limited: true });
+});
+
 test('title, notes and tags round-trip independently of the prompt and of role inversion', () => {
     const profile = {
         ...emptyProfile(), name: 'A', title: 'Captain', body: '{{user}} meets {{char}}.',
@@ -150,6 +165,41 @@ test('role inversion changes both sides once and leaves other literal macros for
     assert.equal(turn('{{ChAr}} / {{USER}}'), '{{user}} / {{char}}');
     assert.equal(hasOtherMacros('{{Char}} and {{USER}}'), false);
     assert.equal(hasOtherMacros(source), true);
+});
+
+test('spaced name macros swap in description, personality and both book key lists without false warnings', () => {
+    const input = {
+        name: '阿澄', description: '{{ char }} 给 {{USER}} 送午餐。', personality: '{{\tChAr}} 喜欢 {{user　}}。',
+        creator_notes: '{{ char }} 是旧友。', tags: ['{{ user }}'],
+        character_book: { name: '便当', entries: [{
+            name: '{{ char }}', comment: '{{ user }}', content: '{{ char }} 给 {{user}} 准备便当。',
+            keys: ['{{char}}', '{{ Char }}'], secondary_keys: ['{{user}}', '{{ user }}'],
+        }] },
+    };
+    const card = extract({ data: input });
+    const original = input.description + '\n\n' + input.personality;
+    assert.equal(hasOtherMacros(original), false);
+    assert.equal(selectText(card, true, false), original);
+    assert.equal(selectText(card, false, true), '{{ user }} 给 {{char}} 送午餐。');
+    const body = selectText(card, true, true);
+    assert.equal(body, '{{ user }} 给 {{char}} 送午餐。\n\n{{\tuser}} 喜欢 {{char　}}。');
+    const local = orientBook(card.book, turn);
+    const [entry] = local.entries;
+    assert.equal(entry.content, '{{ user }} 给 {{char}} 准备便当。');
+    assert.deepEqual(entry.keys, ['{{user}}', '{{ user }}']);
+    assert.deepEqual(entry.secondary_keys, ['{{char}}', '{{ char }}']);
+    assert.equal(entry.name, '{{ char }}');
+    assert.equal(entry.comment, '{{ user }}');
+    const exported = forCharacter({ ...card.profile, body }, local);
+    assert.equal(exported.data.creator_notes, input.creator_notes);
+    assert.deepEqual(exported.data.tags, input.tags);
+    const again = extract(exported);
+    assert.equal(selectText(again, true, true), body);
+    assert.deepEqual(orientBook(again.book, turn), local);
+    for (const other of ['{{ charName }}', '{{ user::foo }}', '{{char a}}', '{{ date }}', '{{ user_1 }}', '{{ $user }}']) {
+        assert.equal(hasOtherMacros('{{ user }}' + other), true);
+        assert.equal(turn(other), other);
+    }
 });
 
 test('invalid embedded book leaves an otherwise usable card and a warning', () => {

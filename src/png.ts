@@ -162,13 +162,13 @@ function decode(payload: Uint8Array) {
     return extract(obj);
 }
 
-// 重新组合图像时仅保留像素与显示所需的块。第三方卡的备注、EXIF 和未知数据不会被再次导出。
-const keep = new Set(['IHDR', 'PLTE', 'sRGB', 'gAMA', 'cHRM', 'tRNS', 'sBIT', 'IDAT']);
+// iCCP 决定了原始像素的颜色。直接复用 IDAT 时必须一同保留，不能把原配置再套到画布转换后的像素上。
+const keep = new Set(['IHDR', 'PLTE', 'sRGB', 'iCCP', 'gAMA', 'cHRM', 'tRNS', 'sBIT', 'IDAT']);
 type Block = Uint8Array<ArrayBuffer>;
 type Range = [number, number];
 type Layout = {
     spans: Range[]; bytes: number; card: Range | undefined; resize: ImageBitmapOptions | undefined;
-    width: number; height: number; hasExif: boolean; prefixCrc: number | undefined; endCrc: number;
+    width: number; height: number; hasExif: boolean; hasIcc: boolean; prefixCrc: number | undefined; endCrc: number;
 };
 
 // 只在两轴都能精确整除时交给解码器缩放。其他比例沿用画布采样，避免透明边缘和纹理变化。
@@ -201,7 +201,7 @@ function* scan(total: number, archive: boolean): Generator<void, Layout, Block> 
     yield* take(8);
     if (!isPng(scratch)) throw new Error('badPng');
     let prefixCrc = archive ? checksum(head, 0, 8) : undefined;
-    let width = 0, height = 0, hasExif = false;
+    let width = 0, height = 0, hasExif = false, hasIcc = false;
     const spans: Range[] = [];
     const slots = new Map<string, Range>();
     let resize: ImageBitmapOptions | undefined;
@@ -245,6 +245,7 @@ function* scan(total: number, archive: boolean): Generator<void, Layout, Block> 
             }
         }
         if (type === 'eXIf') hasExif = true;
+        if (type === 'iCCP') hasIcc = true;
         if (type === 'IDAT') pixelBytes += size;
         if (keep.has(type)) {
             if (prefixCrc !== undefined) prefixCrc = appendChunk(prefixCrc, size, sum);
@@ -257,7 +258,7 @@ function* scan(total: number, archive: boolean): Generator<void, Layout, Block> 
         }
         if (type === 'IEND') {
             if (size || !pixelBytes || end + 4 !== total) throw new Error('badPng');
-            return { spans, bytes, width, height, hasExif, resize, card: slots.get('ccv3') ?? slots.get('chara'),
+            return { spans, bytes, width, height, hasExif, hasIcc, resize, card: slots.get('ccv3') ?? slots.get('chara'),
                 prefixCrc, endCrc: sum };
         }
         offset = end + 4;
@@ -283,7 +284,7 @@ function compose(layout: Layout, total: number, part: (start: number, end: numbe
     function image(profile?: Profile, book?: Book, frame?: BackupFrame) {
         return profile ? save(profile, book, frame).png : new Blob([...pictures, tail], { type: 'image/png' });
     }
-    return { hasExif: layout.hasExif, matches, save, image };
+    return { hasExif: layout.hasExif, hasIcc: layout.hasIcc, matches, save, image };
 }
 
 export function inspectPng(buffer: ArrayBuffer, source?: Blob, archive = false) {
@@ -346,6 +347,20 @@ export async function inspectFile(source: Blob, archive = false) {
     };
 }
 
+const streams = (image: Blob) => image.size >= 8 * 1024 * 1024 && typeof image.stream === 'function';
+
+export async function readPng(image: Blob, job: Job) {
+    if (image.size > inputLimit) throw new Error('tooLarge');
+    const archive = job.kind === 'save' && !!job.archive;
+    if (streams(image)) return inspectFile(image, archive);
+    const buffer = await image.arrayBuffer();
+    const view = new DataView(buffer);
+    // 小头像会留在草稿里。压缩大图和直接导出时才借用原文件的分片。
+    const large = buffer.byteLength >= 24 && (view.getUint32(16) > 1024 || view.getUint32(20) > 1024);
+    const borrow = large || (job.kind !== 'open' && job.kind !== 'photo');
+    return inspectPng(buffer, borrow ? image : undefined, archive);
+}
+
 async function decodeBitmap(blob: Blob, resize?: ImageBitmapOptions) {
     if (resize) {
         try { return await createImageBitmap(blob, resize); }
@@ -359,8 +374,9 @@ async function decodeBitmap(blob: Blob, resize?: ImageBitmapOptions) {
 }
 
 type PhotoJob = Job & { kind: 'prepare' | 'crop' | 'save' };
+type Paint = { kind: 'prepare' | 'save' } | Pick<Extract<Job, { kind: 'crop' }>, 'kind' | 'crop' | 'nativeFrame'>;
 
-function draw(bitmap: ImageBitmap, job?: PhotoJob) {
+function draw(bitmap: ImageBitmap, job?: Paint) {
     const crop = job?.kind === 'crop' ? job.crop : undefined;
     const edge = crop ? 512 : job?.kind === 'save' ? Infinity : 1024;
     const w = crop?.size ?? bitmap.width, h = crop?.size ?? bitmap.height;
@@ -368,7 +384,7 @@ function draw(bitmap: ImageBitmap, job?: PhotoJob) {
     const width = Math.max(1, Math.round(w * ratio)), height = Math.max(1, Math.round(h * ratio));
     const pad = job?.kind === 'crop' && job.nativeFrame ? Math.ceil(height / 4) : 0;
     const canvas = new OffscreenCanvas(width, height + pad * 2);
-    const paint = canvas.getContext('2d');
+    const paint = canvas.getContext('2d', { colorSpace: 'srgb' });
     if (!paint) throw new Error('badPng');
     if (job && ratio < 1) paint.imageSmoothingQuality = 'high';
     if (crop) paint.drawImage(bitmap, crop.x, crop.y, w, h, 0, pad, width, height);
@@ -386,6 +402,12 @@ function draw(bitmap: ImageBitmap, job?: PhotoJob) {
     return canvas;
 }
 
+async function encodePng(canvas: OffscreenCanvas) {
+    const png = await canvas.convertToBlob({ type: 'image/png' });
+    if (png.size > inputLimit) throw new Error('tooLarge');
+    return png;
+}
+
 // 预览和框选都基于解码器已转正的原图。选框按原图像素传递，头像只重采样一次。
 export async function renderPhoto(job: PhotoJob, format: ImageFormat): Promise<Output> {
     const crop = job.kind === 'crop' ? job.crop : undefined;
@@ -399,8 +421,7 @@ export async function renderPhoto(job: PhotoJob, format: ImageFormat): Promise<O
         if (crop && (crop.x + crop.size > width || crop.y + crop.size > height)) throw new Error('dimensions');
         canvas = draw(bitmap, job);
     } finally { bitmap.close(); }
-    const png = await canvas.convertToBlob({ type: 'image/png' });
-    if (png.size > inputLimit) throw new Error('tooLarge');
+    const png = await encodePng(canvas);
     return job.kind === 'prepare' ? { png, width, height, format } : { png };
 }
 
@@ -414,22 +435,48 @@ export async function compact(blob: Blob, preserve: boolean, resize?: ImageBitma
         canvas = draw(bitmap);
     } finally { bitmap.close(); }
     // 编码时不再占用原始大位图。
-    return canvas.convertToBlob({ type: 'image/png' });
+    return encodePng(canvas);
 }
 
 type Chunks = ReturnType<typeof inspectPng> | Awaited<ReturnType<typeof inspectFile>>;
 
-// 手选立绘先按解码器显示的方向取景。丢弃 eXIf 前要先转正像素，180° 时不能靠宽高判断。
+// 丢弃 eXIf 前先让解码器转正，包括成品卡和原生头像。镜像或旋转 180° 时不能靠宽高判断。
 export function needsOrientation(job: Job, chunks: Chunks) {
-    return job.kind === 'save' && job.fullResolution && chunks.hasExif;
+    return chunks.hasExif && (job.kind === 'open' || job.kind === 'photo' || job.kind === 'save');
 }
 
 async function snapshot(png: Blob) {
     return new Blob([await png.arrayBuffer()], { type: 'image/png' });
 }
 
-export async function finishPng(job: Job, chunks: Chunks, streamed = false): Promise<Output> {
+// 备份坐标基于看到的原图。用同一张转正后的位图生成头像和预览，只在有 EXIF 时重建完整原件。
+async function restoreArtwork(input: Blob, frame: BackupFrame, orient: boolean): Promise<Output> {
+    const bitmap = await decodeBitmap(input, { imageOrientation: 'from-image' });
+    const matches = frame.width === bitmap.width && frame.height === bitmap.height;
+    let portrait: OffscreenCanvas, full: OffscreenCanvas | undefined, cover: OffscreenCanvas | undefined;
+    try {
+        checkDimensions(bitmap.width, bitmap.height);
+        if (matches) {
+            portrait = draw(bitmap, { kind: 'crop', crop: frame.crop, nativeFrame: true });
+            if (orient) full = draw(bitmap, { kind: 'save' });
+            if (Math.max(frame.width, frame.height) > 1024 || (!orient && input.size > portraitLimit)) cover = draw(bitmap);
+        } else portrait = draw(bitmap);
+    } finally { bitmap.close(); }
+    const png = await encodePng(portrait);
+    if (!matches) return { png };
+    const image = full ? await encodePng(full) : input;
+    const preview = cover ? await encodePng(cover) : image;
+    return { png, artwork: { ...frame, image, preview } };
+}
+
+export async function finishPng(job: Job, chunks: Chunks, streamed = streams(job.image)): Promise<Output> {
+    const orient = needsOrientation(job, chunks);
     if (job.kind === 'save') {
+        if (orient) {
+            const { png } = await renderPhoto(job, 'png');
+            chunks = await readPng(png, job);
+            streamed = false;
+        }
         const result = chunks.save(job.person, job.book, job.archive?.frame);
         const { png } = result;
         // 仅在剥去大量冗余数据后复制小结果，避免下载链接长时间占用整张原图。
@@ -437,18 +484,21 @@ export async function finishPng(job: Job, chunks: Chunks, streamed = false): Pro
         return result;
     }
     const card = job.kind === 'open' ? await chunks.read() : undefined;
-    const input = chunks.image();
-    let png = await compact(input, true, chunks.resize);
-    // 小头像的切片可能拖住整张大卡，来自本机文件或角色列表的草稿都需要独立快照。
-    if (streamed && png === input) png = await snapshot(png);
-    // 只认备份卡中与真实图像一致的取景信息。普通成品卡、尺寸已变的转存卡都沿用原来的预览。
+    // 完整源文件仅交给解码器，不能把其中的 EXIF、旧卡片或备注放进草稿。
+    const input = orient ? job.image : chunks.image();
     if (card?.backupFrame) {
-        const { width, height, crop } = card.backupFrame;
-        if (chunks.matches(card.backupFrame)) {
-            const avatar = await renderPhoto({ kind: 'crop', image: input, crop, nativeFrame: true }, 'png');
-            return { card, png: avatar.png, artwork: { image: input, preview: png, width, height, crop } };
+        if (orient || chunks.matches(card.backupFrame)) {
+            const clean = !orient && streamed && input.size <= portraitLimit ? await snapshot(input) : input;
+            const restored = await restoreArtwork(clean, card.backupFrame, orient);
+            if (!restored.artwork) delete card.backupFrame;
+            return { card, ...restored };
         }
         delete card.backupFrame;
     }
+    // 方向可能交换两轴，不能拿编码尺寸指定缩放。酒馆会重编码头像并移除 ICC，上传前先转成 sRGB。
+    const hint = orient ? { imageOrientation: 'from-image' as const } : chunks.resize;
+    let png = await compact(input, !orient && !chunks.hasIcc, hint);
+    // 小头像的切片可能拖住整张大卡，来自本机文件或角色列表的草稿都需要独立快照。
+    if (streamed && png === input) png = await snapshot(png);
     return card ? { card, png } : { png };
 }

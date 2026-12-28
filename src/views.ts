@@ -1,11 +1,11 @@
 import { button, icon, make } from './dom.js';
 import { artwork, artUrl } from './art.js';
-import { api, portrait, remember, setSort, worlds, type Item } from './host.js';
+import { api, hasSameName, portrait, remember, sameNameNumbers, setSort, worlds, type Item } from './host.js';
 import { actions, bookButton, editorTools, stateIcons, tools } from './management.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
 import type { Book } from './lore.js';
-import { hasOtherMacros, notesLimit, selectText, tagKey, turn } from './profile.js';
+import { characterCount, hasOtherMacros, notesLimit, selectText, tagKey, turn } from './profile.js';
 
 function field(name: string, control: HTMLElement, cls = '') {
     const wrap = make('label', 'pmx-field ' + cls);
@@ -127,35 +127,13 @@ export function drawToolbar(s: Library) {
     return head;
 }
 
-// 卡册每次从酒馆刷新都得到新数组。未保存的草稿有自己的副本，不会改动这份索引。
-const nameKey = (name: string) => name.trim().normalize('NFC').toLocaleLowerCase();
 const compareNames = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
-const nameIndexes = new WeakMap<Item[], { numbers: Map<string, string>; names: Map<string, string | number> }>();
-function nameIndex(items: Item[]) {
-    const previous = nameIndexes.get(items);
-    if (previous) return previous;
-    const names = new Map<string, string | number>();
-    const numbers = new Map<string, string>();
-    for (const { id, user } of items) {
-        const name = nameKey(user.name);
-        const first = names.get(name);
-        // 大多数姓名只出现一次。遇见第二张才补上原件编号，此后只记下数量。
-        if (first === undefined) { names.set(name, id); continue; }
-        if (typeof first === 'string') numbers.set(first, '#1');
-        const count = typeof first === 'number' ? first + 1 : 2;
-        names.set(name, count);
-        numbers.set(id, '#' + count);
-    }
-    const index = { numbers, names };
-    nameIndexes.set(items, index);
-    return index;
-}
-export function sameNameNumbers(items: Item[]) {
-    return nameIndex(items).numbers;
-}
-export function hasSameName(items: Item[], value: string) {
-    const name = nameKey(value);
-    return !!name && nameIndex(items).names.has(name);
+export { sameNameNumbers, hasSameName } from './host.js';
+
+// textarea 只读出 LF。还原最后一处修改时连原始换行一起还原，避免改称号也重写正文。
+export function textReader(original = '') {
+    const displayed = original.replace(/\r\n?/g, '\n');
+    return (value: string) => value === displayed ? original : value;
 }
 
 // 列表中的 46px 小头像才用酒馆的缩略图。网格展示原卡图或独立的等比立绘。
@@ -209,7 +187,7 @@ function tile(s: Library, item: Item, context: ReturnType<typeof api>, number?: 
         if (s.favorite.has(id)) s.favorite.delete(id);
         else s.favorite.add(id);
         remember({ favorites: [...s.favorite] });
-        if (s.starred) s.updateList(true);
+        if (s.starred) s.updateList(true, 'favorite');
         else updateStar();
     }, 'star', 'pmx-pin', true);
     function updateStar() {
@@ -334,7 +312,14 @@ function chooseTags(s: Library, filter: boolean, after: () => void) {
     }).catch(() => s.note(s.tr('failed'), true));
 }
 
-export function drawList(s: Library, restore?: { top: number; count: number }) {
+// 翻页时按钮可能被替换或变灰。到达边界后把焦点交给反方向按钮。
+function focusPager(direction: 'prev' | 'next', prev: HTMLButtonElement, next: HTMLButtonElement) {
+    const target = direction === 'prev' ? prev : next;
+    const other = direction === 'prev' ? next : prev;
+    (target.disabled ? other : target).focus({ preventScroll: true });
+}
+
+export function drawList(s: Library, restore?: { top: number; count: number }, reveal?: string) {
     const aside = make('aside', 'pmx-library');
     aside.setAttribute('aria-label', s.tr('library'));
     const row = make('div', 'pmx-filter');
@@ -350,7 +335,7 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
     const fav = button(s.tr(s.starred ? 'all' : 'favOnly'), () => {
         s.starred = !s.starred;
         s.page = 0;
-        s.updateList();
+        s.updateList(false, 'favorite');
     }, 'star', 'pmx-fav', true);
     fav.setAttribute('aria-pressed', String(s.starred));
     const view = button(s.tr(s.grid ? 'list' : 'grid'), () => {
@@ -386,22 +371,32 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
         }, { root: group, rootMargin: '240px 0px' }) : undefined;
     let lastTop = restore?.top ?? 0;
     group.onscroll = () => { if (group.clientHeight) lastTop = group.scrollTop; };
-    const restoreScroll = () => { if (lastTop && group.isConnected && group.clientHeight) group.scrollTop = lastTop; };
+    let revealCard: HTMLElement | undefined;
+    const restoreScroll = () => {
+        if (!group.isConnected || !group.clientHeight) return;
+        if (lastTop) group.scrollTop = lastTop;
+        if (revealCard && revealCard === marked) {
+            const box = group.getBoundingClientRect(), card = revealCard.getBoundingClientRect();
+            if (card.top < box.top) group.scrollTop += card.top - box.top;
+            else if (card.bottom > box.bottom) group.scrollTop += card.bottom - box.bottom;
+        }
+        revealCard = undefined;
+    };
     const nav = make('div', 'pmx-pages pmx-line');
     const dir = button(s.tr(s.order === 'asc' ? 'descending' : 'ascending'), () => {
         const direction = s.order === 'asc' ? 'desc' : 'asc';
         try { setSort(direction); } catch { s.note(s.tr('missingNative'), true); }
         s.order = direction;
         s.page = 0;
-        s.updateList();
+        s.updateList(false, 'sort');
     }, 'sort', 'pmx-ghost', true);
     const size = make('select');
     size.setAttribute('aria-label', s.tr('perPage'));
     for (const n of [5,10,25,50,100,250,500,1000]) size.append(new Option(String(n), String(n)));
     size.value = String(s.pageSize);
-    const prev = button(s.tr('previousPage'), () => { s.page--; paint(); }, 'prev', 'pmx-ghost', true);
+    const prev = button(s.tr('previousPage'), () => { s.page--; paint(); focusPager('prev', prev, next); }, 'prev', 'pmx-ghost', true);
     const pageNum = make('span', 'pmx-muted');
-    const next = button(s.tr('nextPage'), () => { s.page++; paint(); }, 'next', 'pmx-ghost', true);
+    const next = button(s.tr('nextPage'), () => { s.page++; paint(); focusPager('next', prev, next); }, 'next', 'pmx-ghost', true);
     nav.append(dir, size, make('span', 'pmx-fill'), prev, pageNum, next);
     const matchTags = filteredByTags ? tagMatches(s.tagFilter) : undefined;
     const items = s.starred || matchTags
@@ -414,8 +409,13 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
     const visible = new Map<string, HTMLElement>();
     let results = items;
     let marked: HTMLElement | undefined;
-    let timer = 0, revision = 0;
+    let timer = 0, revision = 0, frame = 0;
     let observer: IntersectionObserver | undefined;
+    const stopReveal = () => {
+        if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+        revealCard = undefined;
+    };
 
     const select = () => {
         const id = s.form.id;
@@ -436,6 +436,7 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
             !results.some(item => item.id === id));
     };
     const paint = () => {
+        stopReveal();
         const initial = restore;
         restore = undefined;
         observer?.disconnect();
@@ -444,6 +445,11 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
         visible.clear();
         marked = undefined;
         const pages = Math.max(1, Math.ceil(results.length / s.pageSize));
+        // 保存后按实际搜索结果定位。改名可能换页，移除所筛标签则只显示筛选外提示。
+        const target = reveal && reveal === s.form.id ? results.findIndex(item => item.id === reveal) : -1;
+        const saved = target >= 0 ? reveal : undefined;
+        reveal = undefined;
+        if (target >= 0) s.page = Math.floor(target / s.pageSize);
         s.page = Math.max(0, Math.min(s.page, pages - 1));
         const start = s.page * s.pageSize;
         const end = Math.min(start + s.pageSize, results.length);
@@ -457,6 +463,7 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
         const increment = end - start > 100 && typeof IntersectionObserver === 'function' ? 50 : s.pageSize;
         let cursor = start;
         const append = (count = increment) => {
+            const before = cursor;
             const stop = Math.min(end, cursor + count);
             const context = api();
             const fragment = document.createDocumentFragment();
@@ -468,6 +475,19 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
             }
             group.append(fragment);
             select();
+            if (saved && s.form.id === saved && before <= target) {
+                // 每页可达千张。改名后跨越很多行时，逐帧补足到目标，随时允许改筛选或换卡。
+                if (cursor <= target) {
+                    frame = requestAnimationFrame(() => {
+                        frame = 0;
+                        if (s.form.id === saved) append();
+                        else observer?.observe(group.lastElementChild!);
+                    });
+                    return;
+                }
+                revealCard = marked;
+                queueMicrotask(restoreScroll);
+            }
             if (cursor < end) observer?.observe(group.lastElementChild!);
         };
         if (increment < end - start) {
@@ -479,7 +499,7 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
         }
         append(Math.max(increment, initial?.count ?? 0));
         // 首次绘制可能发生在挂载前，或等搜索分批完成后。需要先补足原有行数再还原滚动。
-        if (initial?.top) queueMicrotask(restoreScroll);
+        if (initial?.top && !revealCard) queueMicrotask(restoreScroll);
         if (start === end) {
             const empty = make('div', 'pmx-empty');
             empty.append(icon('user'), make('span', '', s.tr('empty')));
@@ -494,6 +514,7 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
         }
     };
     const dispose = () => {
+        stopReveal();
         ++revision;
         clearTimeout(timer);
         observer?.disconnect();
@@ -501,6 +522,7 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
         observer = undefined;
     };
     const query = (delay: boolean) => {
+        stopReveal();
         const token = ++revision;
         const valid = () => token === revision && !s.abort.signal.aborted;
         clearTimeout(timer);
@@ -531,6 +553,7 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
     };
     size.onchange = () => {
         restore = undefined;
+        reveal = undefined;
         s.pageSize = Number(size.value);
         remember({ perPage: s.pageSize });
         s.page = 0;
@@ -539,6 +562,7 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
     const input = (event: Event) => {
         if (s.filter === search.value) return;
         restore = undefined;
+        reveal = undefined;
         s.filter = search.value;
         s.page = 0;
         // 粘贴、输入法选词后的文本已经完整，不必再等一次键盘防抖。
@@ -554,7 +578,8 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
     if (filteredByTags) {
         const line = make('div', 'pmx-line pmx-current-tags');
         const names = s.tagFilter?.join(' + ') ?? s.tr('noTags');
-        const selected = button(names, () => chooseTags(s, true, focusFilter), undefined, 'pmx-fill pmx-ghost');
+        const selected = button(names, () => chooseTags(s, true, focusFilter), s.tagFilter ? 'tag' : 'noTag', 'pmx-fill pmx-ghost');
+        if (!s.tagFilter) selected.setAttribute('aria-label', s.tr('systemFilter') + ' · ' + names);
         const clear = button(s.tr('clearTags'), () => {
             s.tagFilter = [];
             s.page = 0;
@@ -572,7 +597,7 @@ export function drawList(s: Library, restore?: { top: number; count: number }) {
     }
     aside.append(group, nav);
     const place = () => restore ?? (group.inert ? undefined : { top: group.clientHeight ? group.scrollTop : lastTop, count: visible.size });
-    return { root: aside, select, dispose, place, restoreScroll };
+    return { root: aside, select, dispose, place, restoreScroll, favorite: fav, sort: dir };
 }
 
 function sourceOptions(s: Library) {
@@ -593,11 +618,11 @@ function sourceOptions(s: Library) {
                 return;
             }
             f[key] = next;
-            f.modifiedBody = false;
+            f.extractedBody = f.user.body;
             s.dirty = true;
             s.updateEditor();
         };
-        if (f.modifiedBody) {
+        if (f.user.body !== f.extractedBody) {
             cb.checked = !next;
             s.confirm(s.tr('manual'), s.tr('extract'), apply);
         } else apply();
@@ -642,10 +667,10 @@ function cardInfo(s: Library) {
     toggle.setAttribute('aria-controls', section.id);
     toggle.append(count, icon('caret'));
     function updateCount() {
-        const n = f.user.notes?.length ?? 0;
+        const n = characterCount(f.user.notes?.replace(/\r\n/g, '\n') ?? '');
         count.hidden = !n;
         count.textContent = s.tr('notesCount').replace('{{count}}', n.toLocaleString());
-        toggle.title = s.tr('notes') + (n ? ' · ' + n + ' ' + s.tr('charCount') : '');
+        toggle.title = s.tr('notes') + (n ? ' · ' + n + ' ' + s.tr(n === 1 ? 'oneChar' : 'charCount') : '');
     }
     function show() {
         toggle.setAttribute('aria-expanded', String(!!f.notesOpen));
@@ -654,11 +679,13 @@ function cardInfo(s: Library) {
         const notes = make('textarea');
         notes.rows = 4;
         notes.maxLength = notesLimit;
+        notes.title = s.tr('textLimit');
         notes.setAttribute('aria-label', s.tr('notes'));
         notes.placeholder = s.tr('notesHint');
         notes.value = f.user.notes ?? '';
+        const read = textReader(f.source?.profile.notes ?? f.base.user.notes);
         notes.oninput = () => {
-            if (notes.value) f.user.notes = notes.value;
+            if (notes.value) f.user.notes = read(notes.value);
             else delete f.user.notes;
             updateCount();
             s.change();
@@ -736,12 +763,12 @@ function preview(s: Library) {
     const content = make('div', 'pmx-stack');
     details.append(content);
     const format = f.swap && f.source?.book === book ? turn : (text: string) => text;
-    const paint = () => {
+    const paint = (direction?: 'prev' | 'next') => {
         const e = book.entries[position.cursor];
         if (!e) { content.replaceChildren(make('span', '', s.tr('emptyBook'))); return; }
         const controls = make('div', 'pmx-line');
-        const prev = button(s.tr('prev'), () => { --position.cursor; paint(); }, 'prev', '', true);
-        const next = button(s.tr('next'), () => { ++position.cursor; paint(); }, 'next', '', true);
+        const prev = button(s.tr('prev'), () => { --position.cursor; paint('prev'); }, 'prev', '', true);
+        const next = button(s.tr('next'), () => { ++position.cursor; paint('next'); }, 'next', '', true);
         prev.disabled = position.cursor === 0;
         next.disabled = position.cursor >= book.entries.length - 1;
         const title = make('strong', 'pmx-fill', [e.name, e.name === e.comment ? '' : e.comment].filter(Boolean).join(' · ') || s.tr('untitled'));
@@ -752,6 +779,7 @@ function preview(s: Library) {
         const keys = make('p', 'pmx-muted', flags.filter(Boolean).join(' · '));
         content.replaceChildren(controls, keys, make('pre', 'pmx-read', format(e.content)));
         if (book.description) content.prepend(make('p', 'pmx-muted pmx-read', s.tr('bookDescription') + ' · ' + book.description));
+        if (direction) focusPager(direction, prev, next);
     };
     details.open = position.open;
     if (position.open) paint();
@@ -877,9 +905,9 @@ export function drawEditor(s: Library) {
     area.value = f.user.body;
     const other = make('p', 'pmx-warning', s.tr('openMacro'));
     other.hidden = !hasOtherMacros(area.value);
+    const read = textReader(f.extractedBody ?? f.base.user.body);
     area.oninput = () => {
-        f.user.body = area.value;
-        f.modifiedBody = true;
+        f.user.body = read(area.value);
         other.hidden = !hasOtherMacros(f.user.body);
         s.change();
     };

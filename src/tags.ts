@@ -58,7 +58,7 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
     const input = make('input');
     input.type = 'search';
     input.autocomplete = 'off';
-    input.maxLength = (tagLimit + 2) * tagsLimit;
+    input.maxLength = (2 * tagLimit + 2) * tagsLimit;
     input.placeholder = s.tr(filter ? 'findTags' : 'tagInput');
     input.setAttribute('aria-label', input.placeholder);
     row.append(input);
@@ -75,6 +75,8 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
     if (!filter) row.append(add);
     let visible = 48;
     const optionsPresent = filter || !!local.size || !!choices.size;
+    const noTags = s.tr('noTags');
+    const system = s.tr('systemFilter') + ' · ' + noTags;
     if (optionsPresent) options.classList.add('pmx-has-options');
 
     const toggle = (entry: Entry | null) => {
@@ -97,12 +99,12 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
         count.textContent = filter ? s.tr('tagAnd') : selected.size + ' / ' + tagsLimit;
         chosen.replaceChildren();
         const remove = (name: string, entry: Entry | null) => {
-            const chip = button(name, () => toggle(entry), undefined, 'pmx-tag-pill pmx-tag-chosen');
-            chip.setAttribute('aria-label', s.tr('removeTag') + ' · ' + name);
+            const chip = button(name, () => toggle(entry), entry ? undefined : 'noTag', 'pmx-tag-pill pmx-tag-chosen');
+            chip.setAttribute('aria-label', s.tr('removeTag') + ' · ' + (entry ? name : system));
             chip.append(icon('close'));
             chosen.append(chip);
         };
-        if (onlyEmpty) remove(s.tr('noTags'), null);
+        if (onlyEmpty) remove(noTags, null);
         for (const [key, name] of selected) remove(name, { key, name, count: 0 });
         chosen.hidden = !chosen.childElementCount;
     };
@@ -116,22 +118,26 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
         const top = options.scrollTop;
         options.replaceChildren();
         let seen = 0;
+        if (filter && (tagKey(noTags).includes(term) || tagKey(s.tr('noTagsAlias')).includes(term))) {
+            const b = button(noTags, () => toggle(null), 'noTag', 'pmx-tag-pill');
+            b.setAttribute('aria-label', system);
+            b.setAttribute('aria-pressed', String(onlyEmpty));
+            b.append(make('small', '', String(untagged)));
+            const tray = make('div', 'pmx-tag-tray');
+            tray.append(b);
+            options.append(make('div', 'pmx-tag-heading', s.tr('systemFilter')), tray);
+            if (refocus === null) nextFocus = b;
+        }
         const section = (entries: Map<string, Entry>, title: 'knownTags' | 'localTags') => {
             const box = make('div', 'pmx-tag-tray');
-            const chip = (name: string, entry: Entry | null, n: number) => {
-                const b = button(name, () => toggle(entry), undefined, 'pmx-tag-pill');
-                b.setAttribute('aria-pressed', String(entry ? selected.has(entry.key) : onlyEmpty));
-                if (n || !entry) b.append(make('small', '', String(n)));
-                if (refocus === (entry?.key ?? null)) nextFocus = b;
-                box.append(b);
-            };
-            if (filter && title === 'knownTags' && tagKey(s.tr('noTags')).includes(term)) {
-                chip(s.tr('noTags'), null, untagged);
-            }
             for (const entry of entries.values()) {
                 if (!entry.key.includes(term)) continue;
                 if (++seen > visible) break;
-                chip(entry.name, entry, entry.count);
+                const b = button(entry.name, () => toggle(entry), undefined, 'pmx-tag-pill');
+                b.setAttribute('aria-pressed', String(selected.has(entry.key)));
+                if (entry.count) b.append(make('small', '', String(entry.count)));
+                if (refocus === entry.key) nextFocus = b;
+                box.append(b);
             }
             if (box.childElementCount) options.append(make('div', 'pmx-tag-heading', s.tr(title)), box);
         };
@@ -151,7 +157,7 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
     // 输入框同时用于搜索和新增。粘贴多项时整批校验，出错就保留输入，方便修正。
     function addTyped() {
         if (!input.value.trim()) return true;
-        const parsed = cardExtras(null, input.value.split(/[,，\r\n]/));
+        const parsed = cardExtras(null, input.value);
         const incoming = parsed.tags ?? [];
         const additions = incoming.filter(name => !selected.has(tagKey(name)));
         if (parsed.limited || !incoming.length || selected.size + additions.length > tagsLimit) {

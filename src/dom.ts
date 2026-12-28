@@ -24,6 +24,7 @@ export function downloadFile(file: Blob, name: string) {
 const paths = {
     mark: 'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM11 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0ZM5 16q3.5-5 7 0M15 10h4M15 14h3',
     tag: 'M3 4v8l9 9 9-9-9-9H4a1 1 0 0 0-1 1ZM9 7.5A1.5 1.5 0 1 1 6 7.5a1.5 1.5 0 0 1 3 0Z',
+    noTag: 'M3 3l18 18M8 3h4l9 9-3.5 3.5M15 18l-3 3-9-9V7',
     note: 'M5 3h14a1 1 0 0 1 1 1v11l-6 6H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM14 21v-6h6M8 8h8M8 12h5',
     tools: 'M3 6h4m4 0h10M3 17h10m4 0h4M11 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm6 11a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z',
     menu: 'M5 12h.1M12 12h.1M19 12h.1m-14-1a1 1 0 1 0 .1 0M12 11a1 1 0 1 0 .1 0M19 11a1 1 0 1 0 .1 0',

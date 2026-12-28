@@ -82,6 +82,13 @@ function sameTags(a?: string[], b?: string[]) {
     return a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((s, i) => s === b[i]));
 }
 
+// 草稿还原和打包结束时用同一份字段清单，避免给人设增加字段后漏掉一条路径。
+export function sameProfile(a: Profile, b: Profile) {
+    return a.name === b.name && a.title === b.title && a.position === b.position &&
+        a.depth === b.depth && a.role === b.role && a.body === b.body &&
+        a.notes === b.notes && sameTags(a.tags, b.tags);
+}
+
 function writeInfo(id: string, info: CardInfo) {
     const refs = preferences().cardInfo;
     if (info.notes || info.tags?.length) {
@@ -128,6 +135,42 @@ function nativeItem(id: string, rawName: unknown, desc: Details, refs?: Prefs['c
         if (extra.tags) user.tags = extra.tags;
     }
     return item;
+}
+
+// 卡册每次从酒馆刷新都得到新数组。未保存的草稿有自己的副本，不会改动这份索引。
+const nameKey = (name: string) => name.trim().normalize('NFC').toLocaleLowerCase();
+const nameIndexes = new WeakMap<Item[], { numbers: Map<string, string>; names: Map<string, string | number> }>();
+function nameIndex(items: Item[]) {
+    const previous = nameIndexes.get(items);
+    if (previous) return previous;
+    const names = new Map<string, string | number>();
+    const numbers = new Map<string, string>();
+    for (const { id, user } of items) {
+        const name = nameKey(user.name);
+        const first = names.get(name);
+        // 大多数姓名只出现一次。遇见第二张才补上原件编号，此后只记下数量。
+        if (first === undefined) { names.set(name, id); continue; }
+        if (typeof first === 'string') numbers.set(first, '#1');
+        const count = typeof first === 'number' ? first + 1 : 2;
+        names.set(name, count);
+        numbers.set(id, '#' + count);
+    }
+    const index = { numbers, names };
+    nameIndexes.set(items, index);
+    return index;
+}
+export function sameNameNumbers(items: Item[]) {
+    return nameIndex(items).numbers;
+}
+export function hasSameName(items: Item[], value: string) {
+    const name = nameKey(value);
+    return !!name && nameIndex(items).names.has(name);
+}
+
+export function getItem(id: string, ctx = api()): Item | undefined {
+    const { powerUserSettings: host, extensionSettings } = ctx;
+    if (!Object.hasOwn(host.personas ?? {}, id)) return;
+    return nativeItem(id, host.personas[id], host.persona_descriptions[id] ?? {}, extensionSettings?.personaManager?.cardInfo);
 }
 
 export function list(): Item[] {
@@ -283,7 +326,10 @@ async function writeBook(book: Book, written?: (name: string) => void): Promise<
     // updateWorldInfoList 遇到 HTTP 错误会静默返回，且会重建两个原生下拉框，留到落盘后调用一次。
     const names = await freshNames(host);
     const name = uniqueBook(book.name, names);
-    const native = host.convertCharacterBook({ ...book, name });
+    // 1.20.1 会把转换输入保留为 originalData，原生编辑和删除却按 uid 查找它。
+    // 只给落盘的副本补上 uid，避免删掉的条目在编号复用时又出现在分享卡里。
+    const entries = book.entries.map(entry => ({ ...entry, uid: entry.id }));
+    const native = host.convertCharacterBook({ ...book, name, entries });
     // 1.20.1 的转换器不写此字段，首次读取会自动迁移、整本回写并发出更新事件。
     // 不导入来源卡的本地角色过滤器。每条独立初始化，避免编辑一条时影响其余条目。
     for (const entry of Object.values(native.entries)) entry.characterFilter ??= [];

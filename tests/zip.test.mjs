@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { crc32 } from 'node:zlib';
 import { png, tag } from './fixtures.mjs';
+import { fileLabel } from '../dist/profile.js';
 import { PngArchive } from '../dist/zip.js';
 
 const bytes = png([tag('chara', { name: '示例', description: 'PNG card' })]);
@@ -84,10 +85,24 @@ test('ZIP duplicate names account for NFC, case and explicit user suffixes', asy
     ]);
 });
 
+test('dot and whitespace names use a safe fallback before ZIP validation', async () => {
+    const archive = new PngArchive();
+    const blanks = [' ', '\u00a0', '\u3000', '\u2007', '\u202f', '\ufeff', '\u2002.\u2009'];
+    for (const blank of blanks) {
+        const label = fileLabel('...' + blank + '...');
+        assert.equal(label, 'Persona Manager.png');
+        archive.add(label, file, checksum);
+    }
+    assert.deepEqual((await inspect(archive)).map(e => e.name), blanks.map((_, i) =>
+        'Persona Manager' + (i ? ' (' + (i + 1) + ')' : '') + '.png'));
+    assert.equal(fileLabel('..　.夏　风. ..'), '夏　风.png');
+    assert.equal(fileLabel('.　. CON . .'), '_CON.png');
+});
+
 test('ZIP rejects unsafe names, empty data and invalid checksums without consuming names', async () => {
     const archive = new PngArchive();
     const invalid = { message: 'badPng' };
-    for (const name of [null, '', '.png', '..png', ' .png', 'a', 'a.jpg', 'a.png.exe', '/a.png', 'x/y.png',
+    for (const name of [null, '', '.png', '..png', ' .png', '\u3000.png', '\u00a0.png', 'a', 'a.jpg', 'a.png.exe', '/a.png', 'x/y.png',
         '..\\x.png', 'C:drive.png', 'a\x00.png', 'a\u202e.png', 'a\ud800.png', 'NUL.txt.png', 'CON.png', 'Lpt¹.png']) {
         assert.throws(() => archive.add(name, file, checksum), invalid);
     }

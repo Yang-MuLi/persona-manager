@@ -1,5 +1,5 @@
 import { activate, api, bindNewBook, confirmBook, current, duplicate, favoriteIds, forgetFavorite, list, loadPortrait, portrait,
-    preferences, readBook, remove, stillBound, storePerson, toggleLock, validatePerson, type Item, type Lock } from './host.js';
+    preferences, readBook, remove, sameProfile, stillBound, storePerson, toggleLock, validatePerson, type Item, type Lock } from './host.js';
 import { button, downloadFile, make } from './dom.js';
 import { artUrl, artwork, confirmAvatar, linkArtwork, prepareSource, readArtwork, storeWithArtwork, type DraftArt } from './art.js';
 import { boundedRead, work } from './jobs.js';
@@ -10,6 +10,7 @@ import { drawEditor, drawList, drawToolbar } from './views.js';
 
 export type Draft = {
     id: string | null;
+    base: Pick<Item, 'user' | 'world'>;
     user: Profile;
     world: string;
     photo: Blob | null;
@@ -21,7 +22,7 @@ export type Draft = {
     embed: boolean;
     swap: boolean;
     withPersonality: boolean;
-    modifiedBody: boolean;
+    extractedBody?: string;
     fromAvatar?: string;
     notesOpen?: boolean;
 };
@@ -43,11 +44,36 @@ export function shareProfile(user: Profile, notes: boolean, tags: boolean): Prof
     return shared;
 }
 
-function draft(item?: Item): Draft {
+export function draft(item?: Item): Draft {
+    const base = item ?? { user: emptyProfile(), world: '' };
     return {
-        id: item?.id ?? null, user: item ? copyProfile(item.user) : emptyProfile(),
-        world: item?.world ?? '', photo: null, preview: '',
-        swap: true, withPersonality: true, modifiedBody: false, embed: false,
+        id: item?.id ?? null, base, user: copyProfile(base.user),
+        world: base.world, photo: null, preview: '',
+        swap: true, withPersonality: true, embed: false,
+    };
+}
+
+export function draftChanged(f: Draft) {
+    if (f.photo || f.art || f.source || f.book || f.pendingWorld || f.world !== f.base.world) return true;
+    return !sameProfile(f.user, f.base.user);
+}
+
+// 连按 Esc 时浏览器可能发出不可取消的 cancel。接管有草稿的两层对话框，
+// 保留子对话框、语言菜单、输入法自己的 Esc，避免一次按键连关两层。
+function escapeKey(e: KeyboardEvent, dismiss: () => void) {
+    if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (!e.repeat) dismiss();
+}
+
+function guardedDialog(dialog: HTMLDialogElement, dismiss: () => void) {
+    dialog.setAttribute('closedby', 'none');
+    dialog.oncancel = e => { e.preventDefault(); dismiss(); };
+    dialog.onkeydown = e => {
+        e.stopPropagation();
+        if (e.key === 'Escape' && e.target instanceof Element && e.target.closest('dialog') === dialog) {
+            escapeKey(e, dismiss);
+        }
     };
 }
 
@@ -97,8 +123,8 @@ export class Library {
         this.alert.hidden = true;
         this.modal.append(this.panel, this.alert);
         // 弹层内的编辑快捷键不能冒泡到聊天的重试、发送或停止按钮。
-        this.modal.onkeydown = this.modal.onkeyup = e => e.stopPropagation();
-        this.modal.oncancel = e => { e.preventDefault(); this.close(); };
+        this.modal.onkeyup = e => e.stopPropagation();
+        guardedDialog(this.modal, () => this.close());
         this.modal.onclose = () => {
             this.abort.abort();
             this.gallery?.dispose();
@@ -116,6 +142,13 @@ export class Library {
         this.modal.showModal();
         this.panel.append(make('p', 'pmx-pad', this.tr('busy')));
         const signal = this.abort.signal;
+        // 控件被禁用或移除时，键盘事件有时落在 body。仅在本窗口独占弹层时兜底。
+        window.addEventListener('keydown', e => {
+            if (e.key !== 'Escape' || e.target !== document.body || !this.modal.open ||
+                document.querySelector('dialog[open]:not(#pmx-window)')) return;
+            e.stopPropagation();
+            escapeKey(e, () => this.close());
+        }, { capture: true, signal });
         let ready = false;
         let pending: File | undefined;
         const drop = (file: File) => {
@@ -176,6 +209,8 @@ export class Library {
     async task<T>(action: () => Promise<T>): Promise<T | undefined> {
         if (this.loading || this.abort.signal.aborted) return;
         this.loading = true;
+        // inert 会让焦点退到页面上，读取期间 Esc 也需要能到达主对话框。
+        if (this.panel.contains(document.activeElement)) this.modal.focus({ preventScroll: true });
         this.panel.inert = true;
         this.modal.classList.add('pmx-busy');
         try { return await action(); }
@@ -187,18 +222,26 @@ export class Library {
             this.loading = false;
             this.panel.inert = false;
             this.modal.classList.remove('pmx-busy');
+            this.restoreFocus();
         }
     }
 
-    draw(keepPlace = false) {
+    private restoreFocus() {
+        if (this.modal.open && document.activeElement === document.body && !this.modal.querySelector('dialog[open]')) {
+            this.modal.focus({ preventScroll: true });
+        }
+    }
+
+    draw(keepPlace = false, reveal?: string) {
         const place = keepPlace ? this.gallery?.place() : undefined;
         this.modal.lang = this.language;
         this.modal.dataset.drop = this.tr('drop');
         this.modal.setAttribute('aria-label', this.tr('brand'));
         this.modal.classList.toggle('pmx-detail', this.mobileDetail);
         this.gallery?.dispose();
-        this.gallery = drawList(this, place);
+        this.gallery = drawList(this, place, reveal);
         this.panel.replaceChildren(drawToolbar(this), this.gallery.root, drawEditor(this));
+        this.restoreFocus();
     }
 
     returnToGallery() {
@@ -214,37 +257,41 @@ export class Library {
         this.modal.classList.add('pmx-detail');
     }
 
-    updateList(keepPlace = false) {
+    updateList(keepPlace = false, refocus?: 'favorite' | 'sort') {
         const old = this.gallery;
         if (!old) return;
         const place = keepPlace ? old.place() : undefined;
         old.dispose();
         this.gallery = drawList(this, place);
         old.root.replaceWith(this.gallery.root);
+        if (refocus) this.gallery[refocus].focus({ preventScroll: true });
+        else this.restoreFocus();
     }
 
     updateEditor() {
         this.modal.classList.toggle('pmx-detail', this.mobileDetail);
         this.gallery?.select();
         this.panel.querySelector('.pmx-editor')?.replaceWith(drawEditor(this));
+        this.restoreFocus();
     }
 
     change() {
-        if (this.dirty) return;
-        this.dirty = true;
+        const dirty = draftChanged(this.form);
+        if (dirty === this.dirty) return;
+        this.dirty = dirty;
         const editor = this.panel.querySelector('.pmx-editor');
         if (!editor) return;
-        this.panel.classList.add('pmx-dirty');
+        this.panel.classList.toggle('pmx-dirty', dirty);
         const save = editor.querySelector<HTMLButtonElement>('[data-save]');
-        if (save) save.disabled = false;
+        if (save) save.disabled = !!this.form.id && !dirty;
         const out = editor.querySelector<HTMLButtonElement>('[data-export]');
         if (out) {
-            out.disabled = true;
-            out.title = this.tr('saveFirst');
+            out.disabled = dirty;
+            out.title = this.tr(dirty ? 'saveFirst' : 'copyCard');
         }
         const use = editor.querySelector<HTMLButtonElement>('[data-use]');
         if (use && this.form.id) {
-            const label = this.tr('saveUse');
+            const label = this.tr(dirty ? 'saveUse' : 'use');
             use.setAttribute('aria-label', label);
             use.title = label;
             use.querySelector('span')!.textContent = label;
@@ -280,19 +327,25 @@ export class Library {
         this.panel.querySelector<HTMLButtonElement>('.pmx-lang')?.focus({ preventScroll: true });
     }
 
-    popup(title: string, cls = '') {
+    popup(title: string, cls = '', changed?: () => boolean) {
         const pop = make('dialog', 'pmx-pop ' + cls);
         pop.setAttribute('aria-label', title);
         const row = make('div', 'pmx-line pmx-pop-head');
-        row.append(make('h3', 'pmx-fill', title), button(this.tr('close'), () => pop.close(), 'close', 'pmx-ghost', true));
+        const dismiss = () => {
+            if (changed?.()) this.confirm(this.tr('discardExpanded'), this.tr('discardYes'), () => pop.close());
+            else pop.close();
+        };
+        if (changed) guardedDialog(pop, dismiss);
+        row.append(make('h3', 'pmx-fill', title), button(this.tr('close'), dismiss, 'close', 'pmx-ghost', true));
         pop.append(row);
         this.modal.append(pop);
         pop.onclose = () => pop.remove();
         return pop;
     }
 
-    leave(action: () => void) {
+    leave(action: () => void, ready?: () => boolean) {
         this.guard(() => {
+            if (ready && !ready()) return;
             this.modal.close();
             action();
         });
@@ -339,6 +392,7 @@ export class Library {
     confirm(message: string, action: string, then: () => void, extra?: HTMLElement) {
         if (this.loading) return;
         const pop = make('dialog', 'pmx-pop');
+        pop.setAttribute('aria-label', message);
         const bar = make('div', 'pmx-line pmx-end');
         const no = button(this.tr('cancel'), () => pop.close());
         const yes = button(action, () => { pop.close(); then(); }, undefined, 'pmx-primary');
@@ -417,7 +471,7 @@ export class Library {
             const hadArt = !!this.form.art;
             this.releasePhoto();
             this.form = {
-                ...draft(), source, withPersonality, user: { ...copyProfile(source.profile), body },
+                ...draft(), source, extractedBody: body, withPersonality, user: { ...copyProfile(source.profile), body },
                 ...(fromAvatar ? { fromAvatar } : {}),
                 photo: result.png, preview: URL.createObjectURL(result.png),
             };
@@ -584,6 +638,7 @@ export class Library {
                     this.items = list();
                     const committed = this.items.find(item => item.id === written);
                     if (committed) {
+                        f.base = committed;
                         f.user = copyProfile(committed.user);
                         f.world = committed.world;
                     }
@@ -593,10 +648,12 @@ export class Library {
             }
             this.releasePhoto();
             this.dirty = false;
-            this.filter = '';
-            this.starred = false;
-            this.tagFilter = [];
-            this.page = 0;
+            if (!base) {
+                this.filter = '';
+                this.starred = false;
+                this.tagFilter = [];
+                this.page = 0;
+            }
             let switched = false;
             try {
                 if (use) {
@@ -610,7 +667,7 @@ export class Library {
                     this.items = list();
                     this.form = draft(this.items.find(item => item.id === id));
                     this.active = await current().catch(() => '');
-                    this.draw();
+                    this.draw(!!base, id);
                 }
             }
             if (!use) this.note(this.tr('saved') + ' · ' + f.user.name);

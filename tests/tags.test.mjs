@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { catalog, localTags } from '../dist/tags.js';
 import { tagMatches, gallerySearch } from '../dist/views.js';
 import { shareProfile } from '../dist/library.js';
-import { emptyProfile, extract, forCharacter, selectText } from '../dist/profile.js';
+import { cardExtras, characterCount, emptyProfile, extract, forCharacter, selectText } from '../dist/profile.js';
 
 const user = { ...emptyProfile(), name: 'Jo', title: 'Mapper', body: '{{user}} reads a chart.',
     notes: 'Creator instructions for {{char}}\n<i>unchanged</i>', tags: ['Sea', '图鉴', 'A,B'] };
@@ -14,6 +14,27 @@ const rows = [
     { id: 'd', user: { ...emptyProfile(), name: 'Jo', tags: ['图鉴', 'Town', 'Café'] }, world: '' },
 ];
 const matching = chosen => rows.filter(tagMatches(chosen)).map(x => x.id);
+
+test('counts and tag limits treat a supplementary character as one Unicode code point', () => {
+    for (const value of ['', '𠮷野', '吉野', '甲🌸𠮷', 'e\u0301', '🌸'.repeat(128000), '\ud800x']) {
+        assert.equal(characterCount(value), Array.from(value).length);
+    }
+    for (const name of ['字'.repeat(99) + '𠮷', '字'.repeat(99) + '🌸', '🌸'.repeat(100)]) {
+        assert.deepEqual(cardExtras(null, name), { tags: [name] });
+        assert.deepEqual(cardExtras(null, [name + '字']), { limited: true });
+        assert.deepEqual(extract(forCharacter({ ...user, tags: [name] })).profile.tags, [name]);
+    }
+    assert.deepEqual(cardExtras('🌸'.repeat(128001), []), { limited: true });
+});
+
+test('literal labels matching the empty-state filter stay independent', () => {
+    const empty = { user: emptyProfile() };
+    for (const name of ['无标签', '未添加任何标签', 'Untagged', 'No tags assigned']) {
+        const tagged = { user: { ...emptyProfile(), tags: [name] } };
+        assert.deepEqual([empty, tagged].filter(tagMatches(null)), [empty]);
+        assert.deepEqual([empty, tagged].filter(tagMatches([name])), [tagged]);
+    }
+});
 
 test('all, untagged and intersection filters are exact and retain the original order', () => {
     assert.deepEqual(matching([]), ['a','b','c','d']);

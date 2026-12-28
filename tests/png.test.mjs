@@ -96,6 +96,47 @@ test('color profile, transparency key and multiple pixel chunks keep their order
     assert.deepEqual(Buffer.from(await result.arrayBuffer()), image);
 });
 
+test('the original linear RGB profile stays paired with its pixels in clean PNGs, exports and backups', async () => {
+    // Synthetic linear RGB matrix profile from the color regression card. The first two NULs delimit name and method.
+    const profile = Buffer.from(
+        'TGluZWFyIFJHQgAAeJydkLFOAkEURc9oYUhMsEBCOYWtvTWQ0FCYxQKo3B03uAnsboZB4APobEj4AIy/' +
+        'YPQX7CVWFNbGwoqaDIPZRrfwNO/k5ibv5YH4Ajg4gUFstNeoynanK48+EQh2+GqYksvm3XXfzvN7v1K4' +
+        'CYcK+AYSlWoD4hooj01qfQKUdLvTBXFvved8aT1w/rTrXHk1EK/Acc/5ynrg/MP6fpfltDWNzW1oIiWb' +
+        'URz6WnqN6j/uz8WEE2Pn5SjoR0rWk4EfxYD9sWtkv8uy5BEuNnA4z7JgAS8zqKyz7OwBijN4XqmRvvvZ' +
+        '+ZdvATPBRAw=', 'base64');
+    const icc = inflateSync(profile.subarray(profile.indexOf(0) + 2));
+    assert.equal(icc.readUInt32BE(0), icc.length);
+    assert.equal(icc.toString('ascii', 36, 40), 'acsp');
+    const original = png([], 4, () => [32, 67, 103]);
+    const idat = original.subarray(33, -12);
+    const bytes = Buffer.concat([signature, header, chunk('iCCP', profile), chunk('iTXt', Buffer.from('PRIVATE')),
+        idat, tag('ccv3', v3), tag('chara', v2), end]);
+    const clean = Buffer.concat([signature, header, chunk('iCCP', profile), idat, end]);
+    const image = new Blob([bytes]);
+    const person = { ...emptyProfile(), name: 'Color' };
+    const frame = { width: 4, height: 4, crop: { x: 1, y: 1, size: 3 } };
+    for (const doc of [inspectPng(exact(bytes), undefined, true), inspectPng(exact(bytes), image, true),
+        await inspectFile(segmented(bytes, 1), true)]) {
+        assert.equal(doc.hasIcc, true);
+        assert.deepEqual(Buffer.from(await doc.image().arrayBuffer()), clean);
+        for (const crop of [undefined, frame]) {
+            const output = await finishPng({ kind: 'save', image, person, archive: { frame: crop } }, doc);
+            const parts = await unpack(output.png);
+            assert.deepEqual(parts.map(c => c.type), ['IHDR', 'iCCP', 'IDAT', 'tEXt', 'IEND']);
+            assert.deepEqual(parts[1].payload, profile);
+            assert.deepEqual(parts[2].payload, idat.subarray(8, -4));
+            assert.deepEqual(standardCard(parts).data.extensions.personaManager.backupFrame, crop);
+            assert.equal(output.crc32, crc32(new Uint8Array(await output.png.arrayBuffer())));
+        }
+    }
+    const single = await work({ kind: 'save', image, person, fullResolution: true }, new AbortController().signal);
+    assert.equal(single.crc32, undefined);
+    assert.deepEqual(Buffer.from(await inspectPng(await single.png.arrayBuffer()).image().arrayBuffer()), clean);
+    bytes[bytes.indexOf(profile) + 20] ^= 1;
+    assert.throws(() => inspect(bytes), { message: 'badCrc' });
+    await assert.rejects(inspectFile(segmented(bytes, 5)), { message: 'badCrc' });
+});
+
 test('portrait and re-export strip old card metadata without changing pixel data or input', async () => {
     const input = png([
         tag('chara', v2), tag('ccv3', v3),
@@ -525,12 +566,16 @@ test('large dimensions, large files, conversions, long text and attached books a
     const person={...emptyProfile(),name:'普通人设'};
     const thick=new Blob([png([chunk('aaAa',Buffer.alloc(65536))])]);
     const oriented=new Blob([png([chunk('eXIf',Buffer.from('49492a0008000000010012010300010000000600000000000000','hex'))])]);
+    const profiled=new Blob([png([chunk('iCCP',Buffer.from('profile\0\0')),tag('chara',v2)])]);
     const wide=new Blob([png([tag('chara',v2)],513)]);
     assert.ok(wide.size < 65536);
     const jobs=[
         {kind:'photo',image:small},
         {kind:'open',image:wide},
         {kind:'open',image:thick},
+        {kind:'open',image:oriented},
+        {kind:'open',image:profiled},
+        {kind:'save',image:oriented,person},
         {kind:'save',image:oriented,person,fullResolution:true},
         {kind:'save',image:small,person:{...person,body:'a'.repeat(16001)}},
         {kind:'save',image:small,person,book:normalizeBook(lore,'Book')},

@@ -36,7 +36,9 @@ function harness(t, width, height, failure) {
     });
     replace(t, 'OffscreenCanvas', class {
         constructor(w, h) { this.width = w; this.height = h; }
-        getContext() {
+        getContext(kind, options) {
+            assert.equal(kind, '2d');
+            assert.equal(options?.colorSpace, 'srgb');
             if (failure === 'context') return null;
             const canvas = this, clips = [];
             return {
@@ -196,24 +198,34 @@ test('full-resolution export retains original PNG pixels and uses oriented JPG/W
     assert.deepEqual(paints.at(-1).args, [0, 0, 576, 1024]);
 });
 
-for (const orientation of [3, 6]) {
-    test('manual PNG export applies EXIF orientation ' + orientation + ' without copying the EXIF block', async t => {
-        const width = orientation === 6 ? 8 : 4, height = orientation === 6 ? 4 : 8;
+function orientedPng(orientation, data = v2, w = 4, h = 8, extra = []) {
+    const base = png(), header = Buffer.from(base.subarray(16, 29));
+    header.writeUInt32BE(w);
+    header.writeUInt32BE(h, 4);
+    const exif = Buffer.from(orientation === 6 ? '4d4d002a00000008000101120003000000010006000000000000' :
+        '49492a0008000000010012010300010000000000000000000000', 'hex');
+    if (orientation !== 6) exif.writeUInt16LE(orientation, 18);
+    const rgb = Buffer.alloc((w * 3 + 1) * h);
+    rgb[1] = 255;
+    return Buffer.concat([base.subarray(0, 8), chunk('IHDR', header), chunk('eXIf', exif),
+        ...extra, chunk('IDAT', deflateSync(rgb)), chunk('iTXt', Buffer.from('PRIVATE')), tag('chara', data), base.subarray(-12)]);
+}
+
+for (const orientation of [2, 3, 4, 5, 6, 7, 8]) {
+    test('PNG imports, portraits and exports apply EXIF orientation ' + orientation + ' before stripping metadata', async t => {
+        const width = orientation >= 5 ? 8 : 4, height = orientation >= 5 ? 4 : 8;
         const { send, calls, paints } = harness(t, width, height);
-        const base = png(), header = Buffer.from(base.subarray(16, 29));
-        header.writeUInt32BE(8, 4); // The source is always 4x8.
-        const exif = Buffer.from('49492a0008000000010012010300010000000000000000000000', 'hex');
-        exif.writeUInt16LE(orientation, 18);
-        const rgb = Buffer.alloc(13 * 8);
-        rgb[1] = 255;
-        const bytes = Buffer.concat([base.subarray(0, 8), chunk('IHDR', header), chunk('eXIf', exif),
-            chunk('IDAT', deflateSync(rgb)), tag('chara', v2), base.subarray(-12)]);
+        const bytes = orientedPng(orientation);
         const image = new Blob([bytes]);
-        const job = { kind: 'save', image, person, fullResolution: true };
         const frame = { width, height, crop: square };
-        for (const archive of [undefined, { frame }]) {
-            const output = await send({ ...job, archive });
+        const jobs = [
+            { kind: 'open' }, { kind: 'photo' }, { kind: 'save', person }, { kind: 'save', person, archive: {} },
+            { kind: 'save', person, fullResolution: true }, { kind: 'save', person, fullResolution: true, archive: { frame } },
+        ];
+        for (const job of jobs) {
+            const output = await send({ ...job, image });
             assert.equal(output.error, undefined);
+            assert.equal(output.card?.format, job.kind === 'open' ? 'V2' : undefined);
             assert.equal(calls.at(-1)?.image, image);
             assert.equal(calls.at(-1)?.options.imageOrientation, 'from-image');
             assert.deepEqual(paints.at(-1)?.args, [0, 0, width, height]);
@@ -221,18 +233,118 @@ for (const orientation of [3, 6]) {
             const view = new DataView(buffer);
             assert.deepEqual([view.getUint32(16), view.getUint32(20)], [width, height]);
             assert.equal(Buffer.from(buffer).includes('eXIf'), false);
-            assert.equal(output.crc32, archive ? crc32(new Uint8Array(buffer)) : undefined);
-            assert.deepEqual(inspectPng(buffer).read().backupFrame, archive?.frame);
+            assert.equal(Buffer.from(buffer).includes('PRIVATE'), false);
+            assert.equal(output.crc32, job.archive ? crc32(new Uint8Array(buffer)) : undefined);
+            if (job.kind === 'save') {
+                const card = inspectPng(buffer).read();
+                assert.deepEqual(card.backupFrame, job.archive?.frame);
+                assert.equal(card.profile.name, person.name);
+            } else assert.throws(() => inspectPng(buffer).read(), { message: 'notCard' });
         }
-        // Ordinary card images do not use the manual illustration path.
-        const ordinary = await send({ kind: 'save', image, person });
-        assert.equal(ordinary.error, undefined);
-        assert.equal(new DataView(await ordinary.png.arrayBuffer()).getUint32(16), 4);
+        assert.deepEqual(Buffer.from(await image.arrayBuffer()), orientedPng(orientation));
         bytes[41] ^= 1;
-        assert.deepEqual(await send({ ...job, image: new Blob([bytes]) }), { error: 'badCrc' });
-        assert.equal(calls.length, 2);
+        for (const job of jobs) assert.deepEqual(await send({ ...job, image: new Blob([bytes]) }), { error: 'badCrc' });
+        assert.equal(calls.length, jobs.length);
     });
 }
+
+test('EXIF backup coordinates use the oriented axes, including the right edge beyond the encoded width', async t => {
+    const { send, calls, paints } = harness(t, 8, 4);
+    const frame = { width: 8, height: 4, crop: { x: 5, y: 1, size: 3 } };
+    const open = frame => send({ kind: 'open', image: new Blob([orientedPng(6, forCharacter(person, undefined, frame))]) });
+    const restored = await open(frame);
+    assert.equal(restored.error, undefined);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(restored.card.backupFrame, frame);
+    assert.deepEqual(restored.artwork.crop, frame.crop);
+    assert.deepEqual(paints[0].args, [5, 1, 3, 3, 0, 1, 3, 3]);
+    for (const image of [restored.artwork.image, restored.artwork.preview, restored.png]) {
+        const bytes = Buffer.from(await image.arrayBuffer());
+        const width = image === restored.png ? 3 : 8, height = image === restored.png ? 5 : 4;
+        assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [width, height]);
+        assert.ok(!bytes.includes('eXIf') && !bytes.includes('PRIVATE') && !bytes.includes('chara'));
+    }
+    const stale = await open({ width: 4, height: 8, crop: { x: 1, y: 5, size: 3 } });
+    assert.equal(stale.error, undefined);
+    assert.equal(stale.artwork, undefined);
+    assert.equal(stale.card.backupFrame, undefined);
+    assert.deepEqual(paints.at(-1).args, [0, 0, 8, 4]);
+    assert.equal(calls.length, 2);
+});
+
+test('streamed EXIF cards skip raw-axis resize hints and still cap the oriented long edge at 1024', async t => {
+    const { send, calls, paints } = harness(t, 1536, 2048);
+    const bytes = orientedPng(6, v2, 2048, 1536, [chunk('aaAa', Buffer.alloc(8 * 1024 * 1024))]);
+    const image = new Blob([bytes]);
+    const opened = await send({ kind: 'open', image });
+    assert.equal(opened.card.format, 'V2');
+    assert.deepEqual(calls[0].options, { imageOrientation: 'from-image' });
+    assert.deepEqual(paints[0].args, [0, 0, 768, 1024]);
+    const result = Buffer.from(await opened.png.arrayBuffer());
+    assert.deepEqual([result.readUInt32BE(16), result.readUInt32BE(20)], [768, 1024]);
+    assert.ok(!result.includes('eXIf') && !result.includes('aaAa'));
+});
+
+test('even tiny ICC portraits render through sRGB before the host discards profiles, while gAMA alone stays lossless', async t => {
+    const { send, calls, paints } = harness(t, 4, 4);
+    const original = png([], 4, () => [32, 67, 103]);
+    // The worker hands this profile to the browser unchanged. Pixel conversion is covered by the browser test.
+    const profile = chunk('iCCP', Buffer.concat([Buffer.from('RGB\0\0'), deflateSync(Buffer.from('test profile'))]));
+    const gamma = chunk('gAMA', Buffer.of(0, 1, 134, 160));
+    const make = (block, data = v2) => new Blob([original.subarray(0, 33), block, original.subarray(33, -12),
+        chunk('iTXt', Buffer.from('PRIVATE')), tag('chara', data), original.subarray(-12)]);
+    const image = make(profile);
+    for (const kind of ['open', 'photo']) {
+        const output = await send({ kind, image });
+        assert.equal(output.error, undefined);
+        assert.equal(output.card?.format, kind === 'open' ? 'V2' : undefined);
+        const decoded = Buffer.from(await calls.at(-1).image.arrayBuffer());
+        assert.ok(decoded.includes(profile) && !decoded.includes('PRIVATE') && !decoded.includes('chara'));
+        assert.notEqual(calls.at(-1).options?.colorSpaceConversion, 'none');
+        assert.deepEqual(paints.at(-1).args, [0, 0, 4, 4]);
+        const pixels = Buffer.from(await output.png.arrayBuffer());
+        assert.ok(!pixels.includes('iCCP') && !pixels.includes('PRIVATE') && !pixels.includes('chara'));
+    }
+    const frame = { width: 4, height: 4, crop: square };
+    const saved = await send({ kind: 'save', image, person, archive: { frame }, fullResolution: true });
+    assert.equal(saved.crc32, crc32(new Uint8Array(await saved.png.arrayBuffer())));
+    assert.equal(calls.length, 2);
+    const restored = await send({ kind: 'open', image: saved.png });
+    assert.deepEqual(restored.artwork.crop, square);
+    assert.equal(inspectPng(await restored.artwork.image.arrayBuffer()).hasIcc, true);
+    assert.equal(inspectPng(await restored.png.arrayBuffer()).hasIcc, false);
+    assert.deepEqual(paints[2].args, [1, 1, 3, 3, 0, 1, 3, 3]);
+    const before = paints.length;
+    const normal = await send({ kind: 'open', image: make(gamma) });
+    assert.equal(paints.length, before);
+    assert.deepEqual(Buffer.from(await normal.png.arrayBuffer()), Buffer.concat([original.subarray(0, 33), gamma, original.subarray(33)]));
+});
+
+test('an oriented ICC source is color-converted once and never reuses the original ICC on new pixels', async t => {
+    const { send, calls, paints } = harness(t, 1600, 900);
+    const frame = { width: 1600, height: 900, crop: { x: 1088, y: 100, size: 512 } };
+    const profile = chunk('iCCP', Buffer.concat([Buffer.from('RGB\0\0'), deflateSync(Buffer.from('test profile'))]));
+    const image = new Blob([orientedPng(6, forCharacter(person, undefined, frame), 900, 1600, [profile])]);
+    const restored = await send({ kind: 'open', image });
+    assert.equal(restored.error, undefined);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].image, image);
+    assert.equal(calls[0].options.imageOrientation, 'from-image');
+    assert.notEqual(calls[0].options.colorSpaceConversion, 'none');
+    assert.deepEqual(paints[0].args, [1088, 100, 512, 512, 0, 128, 512, 512]);
+    const saved = await send({ kind: 'save', image, person, fullResolution: true, archive: { frame } });
+    assert.equal(saved.crc32, crc32(new Uint8Array(await saved.png.arrayBuffer())));
+    assert.deepEqual(inspectPng(await saved.png.arrayBuffer()).read().backupFrame, frame);
+    for (const [file, width, height] of [[restored.artwork.image, 1600, 900], [restored.artwork.preview, 1024, 576],
+        [restored.png, 512, 768], [saved.png, 1600, 900]]) {
+        const bytes = Buffer.from(await file.arrayBuffer());
+        assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [width, height]);
+        assert.ok(!bytes.includes('eXIf') && !bytes.includes(profile) && !bytes.includes('PRIVATE'));
+    }
+    const invalid = { width: 900, height: 1600, crop: square };
+    const bad = await send({ kind: 'save', image, person, fullResolution: true, archive: { frame: invalid } });
+    assert.deepEqual(bad, { error: 'artMissing' });
+});
 
 test('invalid decoded dimensions, missing canvas and oversized PNG output release the bitmap', async t => {
     for (const [width, height, failure, error] of [

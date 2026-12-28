@@ -51,7 +51,7 @@ test('native rows with empty portable aliases retain their active keywords and p
     }
 });
 
-test('only portable metadata survives a native conversion, with current text and activation intact', () => {
+test('a UID-tracked original keeps only portable metadata across native edits', () => {
     const source = normalizeBook({
         description: 'Book overview',
         entries: [{ id: 7, name: 'Archive', comment: 'Index', content: 'OLD_TEXT', keys: ['OLD_KEY'],
@@ -61,7 +61,8 @@ test('only portable metadata survives a native conversion, with current text and
     assert.equal(source.entries[0].name, 'Archive');
     assert.equal(source.entries[0].comment, 'Index');
     assert.equal(source.entries[0].extensions.group_weight, 0);
-    const current = normalizeBook({ originalData: source, entries: {
+    const originalData = { ...source, entries: source.entries.map(e => ({ ...e, uid: e.id })) };
+    const current = normalizeBook({ originalData, entries: {
         7: { uid: 7, key: ['New key'], content: 'New text', comment: 'New note', disable: true, groupWeight: 0 },
         8: { uid: 8, key: [], content: 'Other' },
     } }, 'Current');
@@ -75,6 +76,73 @@ test('only portable metadata survives a native conversion, with current text and
     assert.equal(swapped.entries[0].extensions.group_weight, 0);
     assert.equal(swapped.entries[1].name, undefined);
     assert.doesNotMatch(JSON.stringify(swapped), /OLD_/);
+});
+
+test('legacy ID-only originals cannot lend deleted names or priorities to replacement entries', () => {
+    const originalData = normalizeBook({ entries: [
+        { id: 0, name: '旧条目名·惊喜生日会', priority: 88, keys: ['蛋糕'], secondary_keys: ['芒果'],
+            comment: '旧笔记', content: '准备一份芒果蛋糕。' },
+        { id: 1, name: '面包', priority: 0, keys: ['烤箱'], comment: '保留对照', content: '烤面包前先预热。' },
+    ] }, '厨房');
+    const entries = {
+        0: { uid: 0, key: ['蛋糕'], keysecondary: ['芒果'], comment: '旧笔记', content: '准备一份芒果蛋糕。' },
+        1: { uid: 1, key: ['烤箱'], comment: '保留对照', content: '烤面包前先预热。' },
+    };
+    const raw = { originalData, entries };
+    const before = clone(raw);
+    const [original, control] = normalizeBook(raw, '厨房').entries;
+    assert.equal(original.name, '旧条目名·惊喜生日会');
+    assert.equal(original.priority, 88);
+    assert.equal(control.name, '面包');
+    assert.equal(control.priority, 0);
+    assert.deepEqual(normalizeBook({ originalData, entries: { 1: entries[1] } }, '厨房').entries, [control]);
+    for (const changes of [
+        { content: '小米熬粥。', comment: '煮粥', key: [], keysecondary: [] },
+        { content: '小米熬粥。' }, { comment: '新笔记' }, { key: ['小米'] }, { keysecondary: [] },
+    ]) {
+        const current = { ...entries[0], ...changes };
+        const result = normalizeBook({ originalData, entries: { ...entries, 0: current } }, '厨房');
+        const [fresh, kept] = result.entries;
+        assert.equal(Object.hasOwn(fresh, 'name'), false);
+        assert.equal(Object.hasOwn(fresh, 'priority'), false);
+        assert.equal(fresh.content, current.content);
+        assert.equal(fresh.comment, current.comment);
+        assert.deepEqual(kept, control);
+        assert.doesNotMatch(JSON.stringify(result), /惊喜生日会/);
+    }
+    assert.deepEqual(raw, before);
+});
+
+test('ambiguous, mismatched and explicitly cleared original metadata cannot reappear', () => {
+    const old = { id: 4, name: 'removed', priority: 7, keys: ['one'], content: 'text' };
+    const live = { uid: 4, key: ['one'], content: 'text' };
+    for (const originals of [[{ ...old, uid: 8 }], [old, old], [{ ...old, keys: {} }]]) {
+        const [item] = normalizeBook({ entries: { 4: live }, originalData: { entries: originals } }, 'A').entries;
+        assert.equal(item.name, undefined);
+        assert.equal(item.priority, undefined);
+    }
+    for (const fields of [{ name: '', priority: null }, { name: 'current', priority: 0 }]) {
+        const [item] = normalizeBook({ entries: { 4: { ...live, ...fields } }, originalData: { entries: [old] } }, 'A').entries;
+        assert.equal(item.name, fields.name || undefined);
+        assert.equal(item.priority, fields.priority ?? undefined);
+    }
+});
+
+test('a fresh native blank entry cannot inherit a deleted blank entry with identical text and keys', () => {
+    const old = { id: 0, name: 'private', priority: 42, keys: [], secondary_keys: [], content: '', comment: '', extensions: {} };
+    const fresh = { uid: 0, key: [], keysecondary: [], content: '', comment: '', addMemo: false };
+    for (const previous of [old, { ...old, uid: 0 }]) {
+        const originalData = { entries: [previous] };
+        const load = current => normalizeBook({ originalData, entries: { 0: current } }, 'A').entries[0];
+        const kept = load({ ...fresh, extensions: {} });
+        assert.equal(kept.name, 'private');
+        assert.equal(kept.priority, 42);
+        for (const current of [fresh, { ...fresh, addMemo: true, comment: '煮粥', content: '小米熬粥。' }]) {
+            const replacement = load(current);
+            assert.equal(replacement.name, undefined);
+            assert.equal(replacement.priority, undefined);
+        }
+    }
 });
 
 test('CC book keeps text, order, activation and explicit zero/false options', () => {

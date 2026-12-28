@@ -143,6 +143,24 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("ExtraAlias", result.stdout)
         self.assertFalse((self.root / "releases").exists())
 
+    def test_license_header_and_root_package_must_agree(self):
+        self.copy_project()
+        module = load_packager(self.root)
+        license_file = self.root / "LICENSE"
+        original = license_file.read_bytes()
+        for changed in (b"MIT License", original.replace(b"MITNC-1.0", b"MITNC-1.1"),
+                        original.replace(b"LicenseRef-MITNC-1.0", b"LicenseRef-MITNC-1.01")):
+            license_file.write_bytes(changed)
+            with self.assertRaisesRegex(ValueError, "License mismatch"):
+                module.gather()
+        license_file.write_bytes(original)
+        lock = self.root / "package-lock.json"
+        data = json.loads(lock.read_bytes())
+        data["packages"][""]["license"] = "MIT"
+        lock.write_text(json.dumps(data), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "Package metadata"):
+            module.gather()
+
     def test_mismatched_compiler_lock_is_rejected(self):
         self.copy_project()
         lock = self.root / "package-lock.json"

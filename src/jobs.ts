@@ -31,7 +31,7 @@ export async function work(job: Job, signal: AbortSignal): Promise<Output> {
         if (buffer.byteLength >= 33 && png.isPng(new Uint8Array(buffer)) &&
             view.getUint32(16) <= 512 && view.getUint32(20) <= 512) {
             const chunks = png.inspectPng(buffer);
-            if (png.needsOrientation(job, chunks)) return background(job, signal);
+            if (png.needsOrientation(job, chunks) || (job.kind === 'open' && chunks.hasIcc)) return background(job, signal);
             const result = await png.finishPng(job, chunks);
             if (signal.aborted) throw new Error('cancel');
             return result;

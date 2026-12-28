@@ -5,6 +5,15 @@ export const notesLimit = 256000;
 export const tagsLimit = 128;
 export const tagLimit = 100;
 
+// 常规中英文直接用长度。遇到代理对再按码点走，长注释也不用拆成字符数组。
+export function characterCount(text: string) {
+    const first = text.search(/[\ud800-\udbff]/);
+    if (first < 0) return text.length;
+    let count = first;
+    for (let i = first; i < text.length; count++) i += text.codePointAt(i)! > 0xffff ? 2 : 1;
+    return count;
+}
+
 /** Values stored for a local persona. No chat, account or server identifiers. */
 export type Profile = {
     name: string;
@@ -71,7 +80,7 @@ export function cardExtras(notes: unknown, tags: unknown): Extras {
         if (!visibleTag.test(text)) { result.limited = true; return; }
         const basic = basicTag.test(text);
         const name = basic ? text : text.normalize('NFC');
-        if (name.length > tagLimit) { result.limited = true; return; }
+        if (name.length > tagLimit && (basic || characterCount(name) > tagLimit)) { result.limited = true; return; }
         const key = basic ? name.toUpperCase() : foldedTag(name);
         if (seen.has(key)) return;
         if (seen.size >= tagsLimit) { result.limited = true; return false; }
@@ -82,12 +91,13 @@ export function cardExtras(notes: unknown, tags: unknown): Extras {
         // 数组中的逗号属于标签本身。
         for (const tag of tags) if (add(tag) === false) break;
     } else if (typeof tags === 'string') {
-        // 旧卡可能是一整行逗号分隔的标签。逐项取值，避免按分隔符数量分配数组。
+        // 旧卡的整段标签沿用手动录入的分隔符。逐项取值，避免按分隔符数量分配数组。
+        const separators = /[,，\r\n]+/g;
         for (let start = 0; start < tags.length;) {
-            const end = tags.indexOf(',', start);
-            if (end < 0) { add(tags.slice(start)); break; }
-            if (end > start && add(tags.slice(start, end)) === false) break;
-            start = end + 1;
+            const next = separators.exec(tags);
+            if (!next) { add(tags.slice(start)); break; }
+            if (next.index > start && add(tags.slice(start, next.index)) === false) break;
+            start = separators.lastIndex;
         }
     } else result.limited = true;
     return result;
@@ -101,11 +111,11 @@ export function placement(position: unknown, depth: unknown, role: unknown) {
     };
 }
 
-// 只对调这两个明确的角色占位符。文本不会被送进命令或宏解释器。
-export const turn = (s: string): string => s.replace(/\{\{(char|user)\}\}/gi,
-    (_, role: string) => role.toLowerCase() === 'char' ? '{{user}}' : '{{char}}');
+// 酒馆允许宏名两侧有空白。只对调姓名宏，保留原排版，不执行宏。
+export const turn = (s: string): string => s.replace(/\{\{(\s*)(char|user)(\s*)\}\}/gi,
+    (_, left: string, role: string, right: string) => '{{' + left + (role.toLowerCase() === 'char' ? 'user' : 'char') + right + '}}');
 export const hasOtherMacros = (s: string): boolean =>
-    /\{\{(?!(?:char|user)\}\})/i.test(s);
+    /\{\{(?!\s*(?:char|user)\s*\}\})/i.test(s);
 
 // 只从角色卡白名单字段取值，不能把 data 或 extensions 整体合并进用户设置。
 // 私人备份的取景信息只含原图尺寸、选框坐标和边长。外部卡不能提供文件地址、原件标识或裁剪脚本。
@@ -196,7 +206,7 @@ export function forCharacter(person: Profile, book?: Book, frame?: BackupFrame) 
 
 export function fileLabel(name: string): string {
     const clean = name.normalize('NFC').replace(/[\x00-\x1F\x7f-\x9f<>:"/\\|?*\u202a-\u202e\u2066-\u2069]/g, '-')
-        .replace(/[\ud800-\udfff]/gu, '').trim().replace(/^\.+/, '');
+        .replace(/[\ud800-\udfff]/gu, '').replace(/^[.\s]+/u, '');
     // Linux 按字节限制文件名。给扩展名、Windows 保留名和浏览器的重名后缀留余量。
     const utf8 = new TextEncoder();
     let stem = '', bytes = 0;
@@ -205,6 +215,7 @@ export function fileLabel(name: string): string {
         if (bytes > 228 || stem.length + char.length > 90) break;
         stem += char;
     }
-    const s = stem.replace(/[. ]+$/, '') || 'Persona Manager';
+    // 点号间的全角空格、不换行空格也要一起去掉，避免给 ZIP 留下纯空白文件名。
+    const s = stem.replace(/[.\s]+$/u, '') || 'Persona Manager';
     return (/^(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)\d) *(?:\.|$)/i.test(s.normalize('NFKC')) ? '_' : '') + s + '.png';
 }

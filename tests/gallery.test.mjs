@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Library } from '../dist/library.js';
+import { Library, draft, draftChanged } from '../dist/library.js';
 import { mount, unmount, watchArtwork } from '../dist/main.js';
 import { Translations } from '../dist/labels.js';
 import { buildBackup } from '../dist/backup.js';
-import { gallerySearch, hasSameName, sameNameNumbers } from '../dist/views.js';
+import { gallerySearch, hasSameName, sameNameNumbers, textReader } from '../dist/views.js';
 import { emptyProfile } from '../dist/profile.js';
 import { favoriteIds, forgetFavorite } from '../dist/host.js';
 
@@ -16,6 +16,64 @@ function withHost(t, ctx) {
         else globalThis.window = previous;
     });
 }
+
+test('undo compares the whole draft without clearing pending portraits, imports, books or tags', () => {
+    const item = { id: 'a.png', world: 'Night', user: {
+        ...emptyProfile(), name: 'Tian', body: 'A\r\nB\rC', notes: 'X\r\nY', tags: ['A','B'],
+    } };
+    const saved = structuredClone(item);
+    const f = draft(item);
+    assert.equal(draftChanged(f), false);
+    const body = textReader(f.user.body), notes = textReader(f.user.notes);
+    f.user.body = body('A\nB\nC!');
+    f.user.notes = notes('X\nY!');
+    assert.equal(draftChanged(f), true);
+    f.user.body = body('A\nB\nC');
+    assert.equal(draftChanged(f), true);
+    f.user.notes = notes('X\nY');
+    assert.equal(draftChanged(f), false);
+    assert.deepEqual(f.user, saved.user);
+    for (const [key, value] of Object.entries({ title: 'new', name: 'Other', position: 4, depth: 0, role: 2,
+        notes: undefined, tags: ['B','A'], body:' ' })) {
+        f.user[key] = value;
+        assert.equal(draftChanged(f), true, key);
+        f.user[key] = saved.user[key];
+        assert.equal(draftChanged(f), false, key);
+    }
+    for (const pending of [{ source: {} }, { photo: new Blob() }, { art: {} }, { book: {}, embed: false },
+        { pendingWorld: 'new book' }, { world: '' }]) {
+        assert.equal(draftChanged({ ...f, ...pending }), true);
+    }
+    const fresh = draft();
+    fresh.user.name = 'Jo';
+    assert.equal(draftChanged(fresh), true);
+    fresh.user.name = '';
+    assert.equal(draftChanged(fresh), false);
+    assert.deepEqual(item, saved);
+});
+
+test('reverting only the last edit restores save, export and switch in place', () => {
+    const form = draft({ id: 'a.png', user: { ...emptyProfile(), name: 'A' }, world: '' });
+    const caption = {};
+    const use = { setAttribute(key, value) { this[key] = value; }, querySelector: () => caption };
+    const save = {}, out = {};
+    const controls = { '[data-save]': save, '[data-export]': out, '[data-use]': use };
+    const editor = { querySelector: key => controls[key] };
+    const panel = { querySelector: () => editor, classList: { toggle(_, value) { this.changed = value; } } };
+    const app = { form, panel, dirty: false, tr: key => key };
+    const change = () => Library.prototype.change.call(app);
+    form.user.title = 'a';
+    change();
+    assert.deepEqual([app.dirty, save.disabled, out.disabled, out.title, use.title], [true, false, true, 'saveFirst', 'saveUse']);
+    form.user.tags = ['one'];
+    form.user.title = '';
+    change();
+    assert.ok(out.disabled);
+    delete form.user.tags;
+    change();
+    assert.deepEqual([app.dirty, panel.classList.changed, save.disabled, out.disabled, out.title], [false, false, true, false, 'copyCard']);
+    assert.deepEqual([use.title, use['aria-label'], caption.textContent], ['use', 'use', 'use']);
+});
 
 test('the duplicate warning and card numbers use identical trimmed, case-insensitive NFC names', () => {
     const rows = ['CaFé', 'Café   ', 'CASE', 'cafe\u0301'].map((name, i) => ({
@@ -130,6 +188,73 @@ test('a narrow library can resume an unsaved new, imported or filtered draft wit
         assert.deepEqual(app.form, initial);
         assert.deepEqual([app.dirty, app.filter, app.page], [true, 'no-match', 2]);
     }
+});
+
+test('the expanded editor guards Escape and the close icon without leaking nested or IME keys', t => {
+    const oldDocument = globalThis.document, oldElement = globalThis.Element;
+    class Node {
+        children = [];
+        classList = { add() {} };
+        append(...nodes) { this.children.push(...nodes); }
+        setAttribute(k, v) { this[k] = v; }
+        closest() { return this; }
+        close() { this.closed = true; }
+    }
+    globalThis.Element = Node;
+    globalThis.document = { createElement: () => new Node(), createElementNS: () => new Node() };
+    t.after(() => {
+        if (oldDocument === undefined) delete globalThis.document;
+        else globalThis.document = oldDocument;
+        if (oldElement === undefined) delete globalThis.Element;
+        else globalThis.Element = oldElement;
+    });
+    const prompts = [];
+    const app = {
+        tr: key => key, modal: new Node(),
+        confirm(message, label, then) {
+            assert.equal(message, 'discardExpanded');
+            assert.equal(label, 'discardYes');
+            prompts.push(then);
+        },
+    };
+    const open = changed => Library.prototype.popup.call(app, 'body', 'pmx-expanded', changed);
+    const pop = open(() => true);
+    const key = (options = {}) => {
+        const event = { target: pop, key: 'Escape', preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.stopped = true; }, ...options };
+        pop.onkeydown(event);
+        assert.ok(event.stopped);
+        return event;
+    };
+    assert.equal(pop.closedby, 'none');
+    for (const opts of [{ key: 'Tab' }, { isComposing: true }, { keyCode: 229 }, { target: new Node() },
+        { defaultPrevented: true }, { repeat: true }]) key(opts);
+    assert.equal(prompts.length, 0);
+    assert.ok(key().defaultPrevented);
+    assert.ok(key().defaultPrevented);
+    pop.children[0].children.find(node => node['aria-label'] === 'close').onclick();
+    assert.equal(prompts.length, 3);
+    assert.ok(!pop.closed);
+    prompts.pop()();
+    assert.ok(pop.closed);
+    const clean = open(() => false);
+    clean.oncancel({ preventDefault() {} });
+    assert.ok(clean.closed);
+});
+
+test('a native action rechecks its target after the user responds to a dirty draft prompt', () => {
+    let connected = true, proceed, closed = false, called = false;
+    const app = { guard(action) { proceed = action; }, modal: { close() { closed = true; } } };
+    Library.prototype.leave.call(app, () => { called = true; }, () => connected);
+    connected = false;
+    proceed();
+    assert.equal(closed, false);
+    assert.equal(called, false);
+    connected = true;
+    Library.prototype.leave.call(app, () => { called = true; }, () => connected);
+    proceed();
+    assert.equal(closed, true);
+    assert.equal(called, true);
 });
 
 test('quick entry waits for the loader, handles late activation and cancels a pending mount', async t => {

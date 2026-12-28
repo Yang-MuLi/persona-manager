@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { crc32, deflateSync } from 'node:zlib';
 import { EventEmitter } from 'node:events';
+import { resolveObjectURL } from 'node:buffer';
 import { chunk, exact, png, tag } from './fixtures.mjs';
 import { native, v2 } from './demo.mjs';
-import { buildBackup } from '../dist/backup.js';
+import { buildBackup, downloadBackup } from '../dist/backup.js';
 import { inspectPng } from '../dist/png.js';
 import { emptyProfile, extract, forCharacter, selectText } from '../dist/profile.js';
 import '../dist/worker.js';
@@ -69,7 +70,7 @@ function setup(t, personas = { 'a.png': '海盐', 'b.png': '海盐', 'c.png': 'O
         terminate() { state.ended++; if (active === this) active = undefined; }
     });
     t.after(() => {
-        assert.equal(events.listenerCount('changed'), 0);
+        assert.deepEqual(events.eventNames(), []);
         assert.equal(state.started, state.ended);
     });
     const run = () => buildBackup(controller.signal, (...args) => state.progress.push(args));
@@ -157,6 +158,72 @@ test('absent book, missing original, and skipped personas are all surfaced befor
     assert.equal(state.reads.length, 0);
 });
 
+test('the partial-download dialog identifies the same card as the gallery and waits for consent', async t => {
+    const { host } = setup(t, { 'c.png': 'User', 'a.png': '幽香', 'b.png': '幽香', 'gone.png': '路人' });
+    const desc = host.powerUserSettings.persona_descriptions;
+    desc['a.png'] = { title: '春日', lorebook: '群山' };
+    desc['b.png'] = { title: '冬日', lorebook: '图书室' };
+    const rows = [], buttons = [], downloads = [];
+    const createElement = tag => {
+        const node = {
+            setAttribute() {}, append() {}, before() {}, remove() {},
+            click() { downloads.push({ name: this.download, blob: resolveObjectURL(this.href) }); },
+        };
+        if (tag === 'li') rows.push(node);
+        if (tag === 'button') buttons.push(node);
+        return node;
+    };
+    replace(t, 'document', { createElement, createElementNS: (_, tag) => createElement(tag) });
+    window.setTimeout = fn => fn();
+    const dialog = Object.assign(new EventTarget(), {
+        append() {}, showModal() { this.open = true; }, close() { this.open = false; this.dispatchEvent(new Event('close')); },
+    });
+    await downloadBackup({
+        abort: new AbortController(), popup: () => dialog, tr: key => key,
+        words: { readable: error => error.message }, note() {},
+    });
+    assert.deepEqual(rows.map(row => row.textContent), [
+        '幽香 · #1 · 春日 · book 群山 · backupNoBook',
+        '路人 · backupSkipped photoFail',
+    ]);
+    assert.equal(dialog.open, true);
+    assert.equal(downloads.length, 0);
+    buttons.find(node => node.title === 'backupAvailable').onclick();
+    assert.equal(dialog.open, false);
+    assert.equal(downloads.length, 1);
+    assert.match(downloads[0].name, /-partial\.zip$/);
+    assert.deepEqual((await read(downloads[0].blob)).map(({ card }) => [card.profile.title, card.book?.name]),
+        [['', undefined], ['春日', undefined], ['冬日', '图书室']]);
+});
+
+test('a skipped same-name card keeps its original gallery number even across NFC and case variants', async t => {
+    const { run } = setup(t, { 'c.png': 'User', 'x.png': ' CAFÉ ', 'b.png': 'cafe\u0301', 'y.png': 'Café' });
+    const { issues, count } = await run();
+    assert.equal(count, 2);
+    assert.deepEqual(issues.map(row => [row.index, row.number, row.code]),
+        [[2, '#1', 'backupSkipped'], [4, '#3', 'backupSkipped']]);
+});
+
+test('full-width and non-breaking spaces between dots survive in the PNG identity', async t => {
+    const names = ['.　.', '.\u00a0.', '. .'];
+    const { run } = setup(t, { 'a.png': names[0], 'b.png': names[1], 'c.png': names[2] });
+    const { issues, blob } = await run();
+    assert.deepEqual(issues, []);
+    const entries = await read(blob);
+    assert.deepEqual(entries.map(e => e.name), ['Persona Manager.png', 'Persona Manager (2).png', 'Persona Manager (3).png']);
+    assert.deepEqual(entries.map(e => e.card.profile.name), names);
+});
+
+test('a cached original belongs to one exact file, including its format', async t => {
+    const { run, refs, state } = setup(t, { 'a.png': '风', 'b.png': '雪' });
+    refs['b.png'] = { ...art, format: 'jpg' };
+    state.photos.set(avatar('b.png'), png());
+    const { issues, blob } = await run();
+    assert.deepEqual(state.calls, [full, full.replace('.png', '.jpg'), avatar('b.png')]);
+    assert.deepEqual(issues.map(x => x.code), ['backupNoArt']);
+    assert.equal((await read(blob))[1].card.backupFrame, undefined);
+});
+
 test('malformed or mismatched art falls back safely and never reads an injected path', async t => {
     const { refs, state, run } = setup(t);
     refs['a.png'] = { ...art, key: '../../other' };
@@ -223,6 +290,83 @@ test('unlinking an earlier book while preparing a later card cancels the archive
         if (state.jobs === 3) host.powerUserSettings.persona_descriptions['a.png'].lorebook = '';
     };
     await assert.rejects(run(), { message: 'backupChanged' });
+});
+test('replacing a persona under the same avatar ID during progress never mixes old text and new pixels', async t => {
+    const id = 'd.png';
+    const { run, host, state, controller } = setup(t, { 'c.png': 'User', [id]: '夏风' });
+    const { personas, persona_descriptions } = host.powerUserSettings;
+    persona_descriptions[id] = { title: '夏装', description: '夏日的风' };
+    const info = host.extensionSettings.personaManager.cardInfo = { [id]: { notes: '清凉', tags: ['夏天'] } };
+    state.photos.set(avatar(id), png());
+    await assert.rejects(buildBackup(controller.signal, index => {
+        if (index !== 2) return;
+        personas[id] = '冬雪';
+        persona_descriptions[id] = { title: '冬装', description: '冬季下雪', lorebook: '图书室' };
+        info[id] = { notes: '暖炉', tags: ['冬天'] };
+        state.photos.set(avatar(id), png([], 4, () => [255, 255, 255]));
+    }), { message: 'backupChanged' });
+    assert.deepEqual(state.calls, [avatar('c.png')]);
+    const { blob, issues } = await run();
+    assert.deepEqual(issues, []);
+    const { card } = (await read(blob))[1];
+    assert.deepEqual([card.profile.name, card.profile.body, card.profile.notes, card.profile.tags, card.book.name],
+        ['冬雪', '冬季下雪', '暖炉', ['冬天'], '图书室']);
+});
+test('a silent edit during encoding stops the backup before reading another card', async t => {
+    const { run, state, host } = setup(t);
+    state.intercept = () => { host.powerUserSettings.persona_descriptions['a.png'].description = '刚更新'; };
+    await assert.rejects(run(), { message: 'backupChanged' });
+    assert.equal(state.jobs, 1);
+});
+for (const [field, change] of [
+    ['notes', ({ info }) => { info.notes = '新注释'; }],
+    ['tags', ({ info }) => { info.tags[0] = '新标签'; }],
+    ['placement', ({ desc }) => { desc.role = 2; }],
+    ['new book', ({ desc }) => { desc.lorebook = '图书室'; }],
+    ['in-place crop', ({ refs }) => { refs['a.png'].crop.x = 0; }],
+    ['replaced artwork map', ({ prefs }) => { prefs.illustrations = {}; }],
+    ['deletion', ({ host }) => { delete host.powerUserSettings.personas['a.png']; }],
+]) {
+    test('the final check catches changes to an earlier unbound card without rereading pictures: ' + field, async t => {
+        const { run, state, host, refs } = setup(t, { 'a.png': '春', 'c.png': '秋' });
+        const desc = host.powerUserSettings.persona_descriptions['a.png'];
+        desc.lorebook = '';
+        refs['a.png'] = structuredClone(art);
+        const prefs = host.extensionSettings.personaManager;
+        const info = { notes: '注释', tags: ['天气'] };
+        prefs.cardInfo = { 'a.png': info };
+        state.intercept = () => { if (state.jobs === 2) change({ host, refs, desc, prefs, info }); };
+        await assert.rejects(run(), { message: 'backupChanged' });
+        assert.deepEqual(state.calls, [full, avatar('c.png')]);
+    });
+}
+test('native avatar updates and ID reuse invalidate the backup, unrelated events and favorites do not', async t => {
+    const { run, state, events, host } = setup(t, { 'c.png': 'User' });
+    Object.assign(host.eventTypes, { PERSONA_UPDATED: 'edit', PERSONA_CREATED: 'create', PERSONA_DELETED: 'delete' });
+    for (const [event, payload] of [['edit', 'c.png'], ['create', { avatarId: 'c.png' }], ['delete', { avatarId: 'c.png' }]]) {
+        state.intercept = () => { events.emit(event, payload); };
+        await assert.rejects(run(), { message: 'backupChanged' });
+        assert.deepEqual(events.eventNames(), []);
+    }
+    state.intercept = () => {
+        events.emit('edit', 'unrelated.png');
+        events.emit('create', { avatarId: 'unrelated.png' });
+        host.extensionSettings.personaManager.favorites = [];
+    };
+    assert.equal((await run()).count, 1);
+});
+test('checking backup inputs enumerates the collection once and only reparses each note once', async t => {
+    let scans = 0, reads = 0;
+    const names = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [i + '.png', '同名']));
+    const { run, state, host } = setup(t, new Proxy(names, { ownKeys(obj) { scans++; return Reflect.ownKeys(obj); } }));
+    const prefs = host.extensionSettings.personaManager;
+    prefs.cardInfo = {};
+    for (const id of Object.keys(names)) {
+        prefs.illustrations[id] = art;
+        prefs.cardInfo[id] = { get notes() { reads++; return '注释'; }, tags: ['海风'] };
+    }
+    assert.equal((await run()).count, 40);
+    assert.deepEqual([scans, reads, state.calls], [1, 80, [full]]);
 });
 test('a terminated worker cannot post an old result into the next job', async t => {
     const { run, state } = setup(t);
