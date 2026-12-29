@@ -42,7 +42,7 @@
   "duplicateAction": "Duplicate",
   "remove": "Delete",
   "sync": "Sync message names",
-  "syncConfirm": "Replace the name and avatar on every user message in this chat with those of “{{name}}”?",
+  "syncConfirm": "Replace the name and avatar on every user message in this chat with “{{name}}” and “{{avatar}}”?",
   "deletedPending": "The persona was deleted. SillyTavern could not confirm a replacement. Select a persona and click Use.",
   "copyPending": "The copy exists, but its avatar could not be verified. Check your connection and update the avatar on this copy.",
   "characterNameRisk": "SillyTavern may change or reject this name. Download the PNG to keep the original name.",
@@ -234,6 +234,8 @@
   "photoFail": "Could not load portrait.",
   "missing": "Persona changed. Reopen the library.",
   "conflict": "The same field changed elsewhere. Saving paused. Some changes may already be in place. Copy your draft, then reopen the gallery to compare.",
+  "savingSettings": "Waiting for SillyTavern to save. Keep this page open…",
+  "settingsPending": "Save has not been confirmed. Keep this page open, check your connection and save this same persona again.",
   "saveFail": "Save failed. Check the SillyTavern notification.",
   "invalidProfile": "Some fields in this persona are invalid. Check and repair the original profile before exporting.",
   "switchFail": "Could not switch. Check persona connections.",
@@ -274,5 +276,14 @@
   "extrasRecovered": "Data linked. Review it before sharing.",
   "backupIndex": "Backup item",
   "backupFile": "File in ZIP",
-  "backupBookCheckFailed": "Could not compare copies of a shared lorebook. Backup stopped. Reload SillyTavern and try again."
+  "backupBookCheckFailed": "Could not compare copies of a shared lorebook. Backup stopped. Reload SillyTavern and try again.",
+  "favoritePending": "Only the name is available. Wait for the full restore before adding a favorite. For a name-only backup, edit and save the persona first.",
+  "extrasPending": "Only the name is available. You can review the data now and link it after the restore finishes. For a name-only backup, edit and save the persona first.",
+  "restoreConflict": "The name in the backup differed from the existing name for this avatar ID. Check the name and description before linking this data.",
+  "legacyExtras": "Some notes or tags were null in the card data. Review the values taken from the outer fields before saving.",
+  "hiddenName": "The name contains a hidden line break or control character. Select the whole name and retype it.",
+  "bookEntryLimit": "This lorebook exceeds the 5,000-entry limit. Split it before exporting.",
+  "bookReadFailed": "Could not read the lorebook. Check the connection and server.",
+  "characterBusy": "SillyTavern is generating a reply. No character was added this time. Try again when generation finishes.",
+  "syncPending": "SillyTavern is loading the chat or checking the persona. Wait for it to finish before syncing."
 }
