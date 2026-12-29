@@ -91,6 +91,131 @@ async function verifyAvatars(versions: AvatarVersion[], signal: AbortSignal, pro
     }
 }
 
+// 一张卡最多用 30 秒。可选资源单独中止，给封面、头像和编码留时间，不能让晚到的结果写进下一张卡。
+async function readUntil<T>(parent: AbortSignal, deadline: number, read: (signal: AbortSignal) => Promise<T>) {
+    check(parent);
+    const left = deadline - performance.now();
+    if (left <= 0) throw new Error('readTimeout');
+    const child = new AbortController();
+    const stop = () => child.abort();
+    parent.addEventListener('abort', stop, { once: true });
+    try { return await boundedRead(child, read, left); }
+    finally { parent.removeEventListener('abort', stop); }
+}
+
+type Picture = {
+    image: Blob;
+    spec?: ReturnType<typeof exportArt>;
+    warning?: 'backupReduced' | 'backupNoArt';
+    version?: AvatarVersion;
+};
+
+// 缓存只属于这一份备份。书的摘要在第一次真正使用时计算，连续副本无需重读或重复计算。
+function cardWriter(digests: Map<string, string | null>) {
+    const batch = imageBatch();
+    let lastArt: { key: string; format: string; image: Blob } | undefined;
+    let lastBook: Book | undefined;
+    function close() {
+        batch.close();
+        lastArt = lastBook = undefined;
+    }
+
+    async function checkedBook(world: string, pending: Promise<Book | undefined>, signal: AbortSignal) {
+        const book = await pending;
+        check(signal);
+        if (!book) return;
+        const before = digests.get(world);
+        if (before !== undefined) {
+            const digest = await bookDigest(book).catch(() => '');
+            check(signal);
+            if (before === null) digests.set(world, digest);
+            else if (!before || !digest) throw new Error('backupBookCheckFailed');
+            else if (digest !== before) throw new Error('backupChanged');
+        }
+        lastBook = book;
+        return book;
+    }
+
+    async function save({ id, user, world }: Item, art: ReturnType<typeof source>, signal: AbortSignal, next?: ReturnType<typeof source>) {
+        const start = performance.now();
+        let book = lastBook?.name === world ? lastBook : undefined;
+        // 等书也会推迟图片解码。立绘有封面时，必须在封面截止之前知道原图能否使用。
+        const first = start + (art?.scaled ? 18000 : 24000);
+        let pending = world && !book ? readUntil(signal, first, s => readBook(world, s)).catch(() => undefined) : undefined;
+        const encode = async (picture: Picture, include?: Book) => {
+            const { image, spec } = picture;
+            const output = await batch.save({
+                kind: 'save', image, person: user, fullResolution: !!spec,
+                archive: spec ? { frame: spec.frame } : {}, ...(include && { book: include }),
+                ...(spec && { expectedSize: spec.expectedSize }),
+            }, signal, next?.format === 'png' && lastArt?.format === 'png' && next.key === lastArt.key && image === lastArt.image);
+            return { output, picture, included: !!include };
+        };
+        const smaller: Picture[] = [];
+        let reason: unknown;
+        // 原图、封面、头像依次尝试。只有图文合并超限时才暂存已读图的引用，先争取把书也带走。
+        for (const variant of !art ? ['avatar'] : art.scaled ? ['full', 'cover', 'avatar'] : ['full', 'avatar']) {
+            check(signal);
+            let picture: Picture;
+            try {
+                if (variant === 'avatar' || !art) {
+                    let version: AvatarVersion | undefined;
+                    const get = (s: AbortSignal) => loadPortrait(id, s, headers => { version = avatarVersion(id, headers); });
+                    const image = smaller.length ? await readUntil(signal, start + 26000, get) : await get(signal);
+                    picture = { image, ...(version && { version }), ...(art !== undefined && { warning: 'backupNoArt' }) };
+                } else {
+                    const cover = variant === 'cover';
+                    let image: Blob;
+                    if (!cover && lastArt?.key === art.key && lastArt.format === art.format) image = lastArt.image;
+                    else {
+                        image = await readUntil(signal, cover ? start + 24000 : first, s => readArtwork(art, s, cover));
+                        check(signal);
+                        if (!cover) lastArt = { key: art.key, format: art.format, image };
+                    }
+                    picture = { image, spec: exportArt(art, cover), ...(cover && { warning: 'backupReduced' }) };
+                }
+            } catch (e) {
+                check(signal);
+                reason = e;
+                continue;
+            }
+            if (pending) {
+                book = await checkedBook(world, pending, signal);
+                pending = undefined;
+            }
+            check(signal);
+            try { return await encode(picture, book); }
+            catch (e) {
+                check(signal);
+                if (book && e instanceof Error && e.message === 'tooMuchText') {
+                    // 书本身装不下。去书后原图仍可能太大或损坏，继续走相同的图源回退。
+                    book = undefined;
+                    try { return await encode(picture); }
+                    catch (withoutBook) { e = withoutBook; }
+                }
+                if (!imageError(e)) throw e;
+                if (book && e.message === 'tooLarge') smaller.push(picture);
+                reason = e;
+            }
+        }
+        // 带书的版本都失败后才去书重试，仍优先保留原图和取景。只为实际采用的图记录警告与头像标头。
+        for (const picture of smaller) {
+            check(signal);
+            try { return await encode(picture); }
+            catch (e) {
+                if (!imageError(e)) throw e;
+                reason = e;
+            }
+        }
+        throw reason;
+    }
+    return { save, close };
+}
+
+function imageError(e: unknown): e is Error {
+    return e instanceof Error && ['artMissing', 'tooLarge', 'badPng', 'badCrc', 'dimensions', 'photoType', 'duplicate'].includes(e.message);
+}
+
 export async function buildBackup(signal: AbortSignal, progress: Progress, checking?: CheckProgress) {
     check(signal);
     // 按下按钮时读全部已保存人设。不能从当前页、搜索结果、收藏或编辑草稿收集。
@@ -113,13 +238,10 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
         previous = world;
     }
     const archive = new PngArchive();
-    const batch = imageBatch();
+    const writer = cardWriter(digests);
     const versions: AvatarVersion[] = [];
     const issues: Issue[] = [];
     let count = 0;
-    // 连续副本常共用图片和世界书。仅缓存上一份，不让整本卡册的原件常驻内存。
-    let lastArt: { key: string; format: string; image: Blob } | undefined;
-    let lastBook: Book | undefined;
     const included = new Set<string>();
     const event = host.eventTypes?.WORLDINFO_UPDATED;
     const personaEvents = ['PERSONA_UPDATED', 'PERSONA_RENAMED', 'PERSONA_CREATED', 'PERSONA_DELETED']
@@ -159,81 +281,21 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
             const control = new AbortController();
             const cancel = () => control.abort();
             signal.addEventListener('abort', cancel, { once: true });
-            const warnings: Label[] = [];
-            let version: AvatarVersion | undefined;
             try {
                 if (item.invalid) throw new Error('invalidProfile');
-                const result = await boundedRead(control, async local => {
-                    check(signal);
-                    verify(item);
-                    const art = originals.get(id);
-                    // 只并行读取当前卡的书和图，不预读下一张大图。原图、封面和头像共用同一次读书。
-                    let book = lastBook?.name === world ? lastBook : undefined;
-                    let pending = world && !book ? readBook(world, local).catch(() => undefined) : undefined;
-                    check(local);
-                    const encode = async (image: Blob, source?: ReturnType<typeof exportArt>) => {
-                        if (pending) {
-                            book = await pending;
-                            pending = undefined;
-                            check(local);
-                            const before = digests.get(world);
-                            if (book && before !== undefined) {
-                                const digest = await bookDigest(book).catch(() => '');
-                                check(local);
-                                // null 表示尚未读过。缺书照常给部分备份提示，只有重读时才要求能核对。
-                                if (before === null) digests.set(world, digest);
-                                else if (!before || !digest) throw new Error('backupBookCheckFailed');
-                                else if (digest !== before) throw new Error('backupChanged');
-                            }
-                            if (book) lastBook = book;
-                            else warnings.unshift('backupNoBook');
-                        }
-                        const attempt = (include?: Book) => batch.save({
-                            kind: 'save', image, person: user, fullResolution: !!source,
-                            archive: source ? { frame: source.frame } : {}, ...(include ? { book: include } : {}),
-                            ...(source && { expectedSize: source.expectedSize }),
-                        }, local);
-                        try { return await attempt(book); }
-                        catch (e) {
-                            // 立绘合并超限时仍优先尝试带书的封面。头像已是最后一张图，去书再试一次。
-                            if (!book || !(e instanceof Error) ||
-                                !(e.message === 'tooMuchText' || (!source && e.message === 'tooLarge'))) throw e;
-                            check(local);
-                            const result = await attempt();
-                            warnings.push('backupNoBook');
-                            return result;
-                        }
-                    };
-                    if (art) {
-                        for (const reduced of (art.scaled ? [false, true] : [false])) {
-                            try {
-                                if (!reduced && (lastArt?.key !== art.key || lastArt.format !== art.format)) {
-                                    const image = await readArtwork(art, local);
-                                    check(local);
-                                    lastArt = { key: art.key, format: art.format, image };
-                                }
-                                const image = reduced ? await readArtwork(art, local, true) : lastArt!.image;
-                                const output = await encode(image, exportArt(art, reduced));
-                                if (reduced) warnings.push('backupReduced');
-                                return output;
-                            } catch (e) {
-                                check(local);
-                                if (!(e instanceof Error) ||
-                                    !['artMissing', 'tooLarge', 'badPng', 'badCrc', 'dimensions', 'photoType', 'duplicate'].includes(e.message)) throw e;
-                            }
-                        }
-                    }
-                    if (art !== undefined) warnings.push('backupNoArt');
-                    return encode(await loadPortrait(id, local, headers => { version = avatarVersion(id, headers); }));
-                });
+                verify(item);
+                const next = items[index + 1];
+                const { output, picture, included: withBook } = await boundedRead(control, local =>
+                    writer.save(item, originals.get(id), local, next && originals.get(next.id)));
                 check(signal);
                 verify(item);
-                if (result.crc32 === undefined) throw new Error('workerFail');
-                const filename = archive.add(fileLabel(user.name), result.png, result.crc32);
-                if (version) versions.push(version);
-                if (world && !warnings.includes('backupNoBook')) included.add(world);
+                if (output.crc32 === undefined) throw new Error('workerFail');
+                const filename = archive.add(fileLabel(user.name), output.png, output.crc32);
+                if (picture.version) versions.push(picture.version);
+                if (withBook) included.add(world);
+                else if (world) report('backupNoBook', filename);
+                if (picture.warning) report(picture.warning, filename);
                 count++;
-                for (const code of warnings) report(code, filename);
             } catch (reason) {
                 // 一张图也没读到时不会走到 encode，及时收回还在等响应的读书请求。
                 control.abort();
@@ -246,10 +308,8 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
         }
         check(signal);
         if (changed) throw new Error('backupChanged');
+        writer.close();
         if (versions.length) {
-            batch.close();
-            lastArt = undefined;
-            lastBook = undefined;
             await verifyAvatars(versions, signal, checking);
             check(signal);
             if (changed) throw new Error('backupChanged');
@@ -273,7 +333,7 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
         for (const id of pending) issues.push({ index: 0, name: id, number: undefined, title: '', world: '', code: 'backupUnlinked' });
         return { blob: count ? archive.finish() : null, issues, count, total: items.length };
     } finally {
-        batch.close();
+        writer.close();
         if (event && books.size) host.eventSource.removeListener(event, updated);
         for (const key of personaEvents) if (key) host.eventSource.removeListener(key, edited);
     }

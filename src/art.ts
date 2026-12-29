@@ -202,7 +202,7 @@ async function undo(paths: string[]) {
     await Promise.allSettled(paths.map(path => send('delete', JSON.stringify({ path }))));
 }
 
-export async function storeWithArtwork(pending: DraftArt | undefined, write: () => Promise<string>) {
+export async function storeWithArtwork(pending: DraftArt | undefined, write: () => Promise<string>, verify?: () => void) {
     if (!pending) return write();
     const { source, crop } = pending;
     const { width, height, format, saved } = source;
@@ -223,6 +223,8 @@ export async function storeWithArtwork(pending: DraftArt | undefined, write: () 
     let id: string;
     try {
         id = await write();
+        // 异步确认头像期间，原版转人设可以把同一文件名换给另一份记录。
+        verify?.();
         if (!hasItem(id)) throw new Error('saveFail');
     } catch (error) {
         await undo(paths);

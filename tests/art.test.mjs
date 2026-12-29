@@ -127,6 +127,50 @@ test('native copy and delete events transfer references without keeping stale na
     assert.equal(listeners.size, 0);
 });
 
+test('a same-ID replacement during avatar verification cannot inherit the artwork or the retry draft', async t => {
+    const { host, calls, replace } = setup(t);
+    const { getItem } = await import('../dist/host.js');
+    const { draft: edit, Library } = await import('../dist/library.js');
+    Object.assign(window, { setTimeout });
+    const rows = host.powerUserSettings.persona_descriptions;
+    let changes = 0;
+    host.SlashCommandParser = { commands: {
+        'persona-get': { callback: () => id },
+        'persona-update': { callback: () => { changes++; return id; } },
+    } };
+    for (const samePixels of [false, true]) {
+        rows[id] = { description: 'Original' };
+        const original = getItem(id), f = edit(original), staged = draft();
+        Object.assign(f, { art: staged, photo: staged.source.preview, preview: staged.url });
+        const app = { form: f, items: [original], dirty: true, task(fn) { this.run = fn(); }, abort: new AbortController() };
+        const start = calls.length, count = changes;
+        replace('Image', class {
+            async decode() {
+                this.naturalWidth = this.naturalHeight = 5;
+                if (this.src.startsWith('/')) {
+                    rows[id] = { description: 'Replacement' };
+                    if (!samePixels) this.naturalWidth = 3;
+                }
+            }
+            removeAttribute() {}
+        });
+        for (let retry = 0; retry < 2; retry++) {
+            Library.prototype.save.call(app, false);
+            await assert.rejects(app.run, /conflict/);
+            assert.equal(f.base, original);
+            assert.equal(f.user.body, 'Original');
+            assert.equal(f.art, staged);
+            assert.equal(f.photo, staged.source.preview);
+            assert.equal(artwork(id), undefined);
+            assert.equal(getItem(id).user.body, 'Replacement');
+            assert.equal(changes, count + 1);
+        }
+        const files = calls.slice(start);
+        assert.deepEqual(files.map(c => c.op), ['upload', 'upload', 'delete', 'delete']);
+        assert.deepEqual(files.slice(0, 2).map(c => c.path), files.slice(2).map(c => c.path));
+    }
+});
+
 test('a native success ID with a default or stale avatar cannot confirm a photo save', async t => {
     const { replace } = setup(t);
     Object.assign(window, { setTimeout });

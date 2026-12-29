@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     cardExtras, tagKey, notesLimit, tagLimit, tagsLimit,
-    emptyProfile, extract, fileLabel, forCharacter, hasOtherMacros, placement, selectText, turn,
+    emptyProfile, extract, fileLabel, forCharacter, hasOtherMacros, mayRenameCharacter, placement, selectText, turn,
 } from '../dist/profile.js';
 import { normalizeBook, orientBook } from '../dist/lore.js';
 import { v2, v3, lore } from './demo.mjs';
@@ -138,6 +138,37 @@ test('conflicting names never attach retired outer notes or tags to the new iden
     }
 });
 
+test('only explicit null that actually restores outer notes or tags needs a legacy warning', () => {
+    for (const spec of ['chara_card_v2', 'chara_card_v3']) {
+        const read = (fields, name = '海岬') => extract({
+            spec, name, creatorcomment: 'Old note', tags: ['Old tag'], data: { name: '海岬', ...fields },
+        });
+        const inherited = read({ creator_notes: null, tags: null });
+        assert.equal(inherited.legacyExtras, true);
+        assert.equal(inherited.profile.notes, 'Old note');
+        assert.deepEqual(inherited.profile.tags, ['Old tag']);
+        assert.equal(inherited.extrasLimited, undefined);
+        assert.equal(read({ tags: null }).legacyExtras, true);
+        assert.equal(read({ creator_notes: null }).legacyExtras, true);
+        assert.equal(read({ creatorcomment: null }).legacyExtras, true);
+        assert.equal(read({ creator_notes: null, tags: null }, 'Other').legacyExtras, undefined);
+        assert.equal(read({ creator_notes: null, creatorcomment: 'Inner' }).legacyExtras, undefined);
+        assert.equal(read({ creator_notes: '', tags: [] }).legacyExtras, undefined);
+        assert.equal(read({}).legacyExtras, undefined);
+        assert.equal(read({}).profile.notes, 'Old note');
+        assert.equal(extract(forCharacter(inherited.profile)).legacyExtras, undefined);
+    }
+});
+
+test('native import warns at the download byte budget without changing the embedded name', () => {
+    for (const [name, risk] of [['a'.repeat(160), false], ['月'.repeat(76), false], ['月'.repeat(76) + 'a', true],
+        ['🐈'.repeat(57), false], ['🐈'.repeat(58), true], ['月'.repeat(84), true], ['月'.repeat(85), true]]) {
+        assert.equal(mayRenameCharacter(name), risk);
+        assert.equal(forCharacter({ ...emptyProfile(), name }).data.name, name);
+        assert.ok(Buffer.byteLength(fileLabel(name)) <= 232);
+    }
+});
+
 test('declared V2 or V3 needs an object payload even with a readable top-level mirror', () => {
     const old = { name: '旧卡', description: '撤回的正文', creatorcomment: '旧备注' };
     for (const spec of ['chara_card_v2', 'chara_card_v3']) {
@@ -236,6 +267,28 @@ test('description and personality stay readable when duplicated, blank or missin
     assert.equal(selectText(extract({ name: 'A', personality: 'Only' }), true, false), 'Only');
     assert.equal(selectText(extract({ name: 'A', description: {}, personality: [] }), true, false), '');
     assert.equal(selectText(extract({ name: 'A', description: ' X \n\nY ' }), true, false), ' X \n\nY ');
+});
+
+test('personality merging compares visible line endings and swapped name macros without rewriting the description', () => {
+    for (const a of ['\r', '\r\n', '\n']) for (const b of ['\r', '\r\n', '\n']) {
+        const description = '  {{ Char }} 给 {{user}}' + a + 'Tea  ';
+        const read = personality => extract({ name: 'A', description, personality });
+        const same = read(description.replace(a, b).trim());
+        assert.equal(selectText(same, true, false), description);
+        assert.equal(selectText(same, true, true), turn(description));
+        const casing = '{{ CHAR }} 给 {{User}}' + b + 'Tea';
+        const other = read(casing);
+        assert.equal(selectText(other, true, true), turn(description));
+        assert.equal(selectText(other, true, false), description + '\n\n' + casing);
+        assert.equal(selectText(other, false, false), description);
+        for (const distinct of [casing.replace('Tea', 'tea'), casing.replace('User', 'CHAR'), casing.replace('User', 'date')]) {
+            assert.equal(selectText(read(distinct), true, true), turn(description + '\n\n' + distinct));
+        }
+    }
+    const body = '{{char}}' + 'a'.repeat(129000);
+    const card = extract({ name: 'A', description: body, personality: body.replace('char', 'CHAR') });
+    assert.equal(selectText(card, true, true), turn(body));
+    assert.throws(() => selectText(card, true, false), /tooMuchText/);
 });
 
 test('role inversion changes both sides once and leaves other literal macros for review', () => {

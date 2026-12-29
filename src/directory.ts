@@ -1,4 +1,4 @@
-import { button, make } from './dom.js';
+import { button, make, preventModifiedEnter } from './dom.js';
 import { api, fetchImage, fileSegment } from './host.js';
 import type { Library } from './library.js';
 
@@ -61,11 +61,7 @@ export function directory(s: Library) {
     };
     search.addEventListener('input', event => { if (!(event as InputEvent).isComposing) filter(); });
     search.addEventListener('compositionend', filter);
-    pop.onkeydown = event => {
-        // 组合键不能顺手选中刚获得焦点的角色。普通回车与原生 Esc 保持原行为。
-        if (event.key === 'Enter' && (event.ctrlKey || event.altKey || event.metaKey) &&
-            !event.isComposing && event.keyCode !== 229) event.preventDefault();
-    };
+    pop.onkeydown = preventModifiedEnter;
     pop.append(search, panel);
     pop.showModal();
     paint();

@@ -192,6 +192,96 @@ test('a moved entry with a reused legacy ID cannot export deleted metadata on co
     }
 });
 
+test('legacy entries must still agree with the active position and options, even if their extension copies match', () => {
+    const old = { id: 0, keys: ['/sea/'], content: '海图', comment: '港口', enabled: true, insertion_order: 100,
+        name: 'Deleted', priority: 777, use_regex: false, position: 'before_char', extensions: {} };
+    const live = { uid: 0, key: old.keys, content: old.content, comment: old.comment, disable: false, order: 100,
+        addMemo: true, extensions: {}, position: 0, role: 0, depth: 4, probability: 100, useProbability: true,
+        scanDepth: null, caseSensitive: null, matchWholeWords: null, useGroupScoring: null, group: '', groupWeight: 100 };
+    const load = (fields, previous = old) => normalizeBook({
+        originalData: { entries: [previous] }, entries: { 0: { ...live, extensions: previous.extensions, ...fields } },
+    }, 'A').entries[0];
+    const metadata = e => [e.name, e.priority, e.use_regex];
+    const keep = ['Deleted', 777, false], skip = [undefined, undefined, true];
+    assert.deepEqual(metadata(load({})), keep);
+    assert.deepEqual(metadata(load({ displayIndex: 5, role: null, sticky: 0, cooldown: 0, delay: 0, delayUntilRecursion: 0 })), keep);
+    for (const change of [
+        { position: 1 }, { scanDepth: 0 }, { group: 'new' }, { caseSensitive: true }, { matchWholeWords: false },
+        { useGroupScoring: true }, { selectiveLogic: 3 }, { probability: 0 }, { useProbability: false }, { depth: 6 },
+        { groupWeight: 0 }, { groupOverride: true }, { ignoreBudget: true }, { matchPersonaDescription: true },
+        { sticky: '0' }, { delayUntilRecursion: 1 }, { excludeRecursion: true }, { vectorized: true },
+    ]) {
+        const item = load(change);
+        assert.deepEqual(metadata(item), skip, JSON.stringify(change));
+        assert.deepEqual(item.keys, old.keys);
+        assert.equal(item.content, old.content);
+        assert.equal(item.position, change.position === 1 ? 'after_char' : 'before_char');
+        assert.deepEqual(metadata(load(change, { ...old, uid: 0 })), keep);
+    }
+    const explicit = { ...old, extensions: { position: 4, role: 2, scan_depth: 5, match_whole_words: false } };
+    const same = { position: 4, role: 2, scanDepth: 5, matchWholeWords: false };
+    assert.deepEqual(metadata(load(same, explicit)), keep);
+    for (const change of [{ position: 0 }, { role: 0 }, { role: null }, { scanDepth: null }, { matchWholeWords: null }]) {
+        assert.deepEqual(metadata(load({ ...same, ...change }, explicit)), skip);
+    }
+    const noPosition = { ...old };
+    delete noPosition.position;
+    assert.deepEqual(metadata(load({ position: 1 }, noPosition)), keep);
+    assert.deepEqual(metadata(load({ position: 0 }, noPosition)), skip);
+    assert.deepEqual(metadata(load({ position: 1, name: 'Current', priority: 0, use_regex: false })), ['Current', 0, false]);
+});
+
+test('local trigger, automation and character filters can rule out old owners without being shared', () => {
+    const old = { id: 0, keys: ['/same/'], content: 'same', name: 'Old only', priority: 777, use_regex: false,
+        extensions: { triggers: ['swipe', 'normal'], automation_id: 'old local' } };
+    const live = { uid: 0, key: old.keys, content: old.content, extensions: clone(old.extensions), addMemo: false,
+        triggers: ['normal', 'swipe'], automationId: 'old local', characterFilter: [] };
+    const read = (fields, previous = old) => {
+        const item = normalizeBook({ entries: { 0: { ...live, ...fields } }, originalData: { entries: [previous] } }, 'A').entries[0];
+        assert.doesNotMatch(JSON.stringify(item), /automation|triggers|characterFilter|old local|new local|swipe|private-id/);
+        return [item.name, item.priority, item.use_regex];
+    };
+    const keep = ['Old only', 777, false], skip = [undefined, undefined, true];
+    assert.deepEqual(read({}), keep);
+    assert.deepEqual(read({ characterFilter: { names: [], tags: [] }, triggers: ['normal', 'normal', 'swipe'] }), keep);
+    assert.deepEqual(read({ extensions: {}, triggers: [], automationId: '' }, { ...old, extensions: {} }), keep);
+    for (const changes of [
+        { triggers: ['swipe'] }, { automationId: 'new local' },
+        { extensions: { ...old.extensions, triggers: ['continue'] } },
+        { extensions: { ...old.extensions, automation_id: 'new local' } },
+        { characterFilter: [{ type: 'persona', name: 'private-id', state: 'oneOf' }] },
+        { characterFilter: { names: ['private-id'], tags: [] } },
+        { characterFilter: { names: [], tags: ['private-id'] } },
+    ]) {
+        assert.deepEqual(read(changes), skip);
+        assert.deepEqual(read(changes, { ...old, uid: 0 }), keep);
+    }
+});
+
+test('legacy metadata follows native defaults for omitted flags, order and editor initialization', () => {
+    const old = { id: 0, keys: [], content: 'same', name: 'Old only', priority: 777, use_regex: false, extensions: {} };
+    const live = { uid: 0, key: [], content: old.content, addMemo: false, disable: true, constant: false, selective: false,
+        useProbability: true, position: 1, role: 0, sticky: null, cooldown: null, delay: null };
+    const read = (fields, previous = old) => {
+        const item = normalizeBook({ entries: { 0: { ...live, extensions: previous.extensions, ...fields } },
+            originalData: { entries: [previous] } }, 'A').entries[0];
+        return [item.name, item.priority, item.use_regex];
+    };
+    const keep = ['Old only', 777, false], skip = [undefined, undefined, true];
+    for (const changes of [{ constant: true }, { selective: true }, { disable: false }, { order: 325 }]) {
+        assert.deepEqual(read(changes), skip);
+    }
+    for (const fields of [{}, { order: 0 }, { order: 100 }]) assert.deepEqual(read(fields), keep);
+    assert.deepEqual(read({ order: 325 }, { ...old, insertion_order: '325' }), keep);
+    const editor = { selective: true, addMemo: true, role: null, sticky: 0, cooldown: 0, delay: 0 };
+    assert.deepEqual(read(editor), keep);
+    assert.deepEqual(read(editor, { ...old, selective: false, extensions: { useProbability: false } }), keep);
+    assert.deepEqual(read({ ...editor, position: 4, role: 0 }, { ...old, extensions: { position: 4 } }), keep);
+    assert.deepEqual(read({ ...editor, constant: true }), skip);
+    assert.deepEqual(read({ ...editor, order: 325 }), skip);
+    assert.deepEqual(read({ ...editor, triggers: ['normal'] }), skip);
+});
+
 test('an ordinary reorder keeps legacy names while a copied display index can disambiguate identical rows', () => {
     const originals = ['First', 'Second'].map((name, id) => ({ id, name, keys: [], content: '', extensions: {} }));
     const display = (first, second) => {

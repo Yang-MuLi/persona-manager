@@ -523,6 +523,13 @@ async function snapshot(png: Blob) {
     return new Blob([await png.arrayBuffer()], { type: 'image/png' });
 }
 
+// 首次导出与共用同一立绘的副本都要脱离大文件，否则一张几百字节的小卡也会拖住原图。
+export async function detachCard(result: Output, image: Blob, streamed = streams(image)) {
+    const { png } = result;
+    if (streamed && png.size <= portraitLimit && png.size * 4 <= image.size) result.png = await snapshot(png);
+    return result;
+}
+
 // 备份坐标基于看到的原图。用同一张转正后的位图生成头像和预览，只在有 EXIF 时重建完整原件。
 async function restoreArtwork(input: Blob, frame: BackupFrame, orient: boolean): Promise<Output> {
     const bitmap = await decodeBitmap(input, { imageOrientation: 'from-image' });
@@ -556,10 +563,7 @@ export async function finishPng(job: Job, chunks: Chunks, streamed = streams(job
         const result = chunks.save(job.person, job.book, job.archive?.frame);
         // 尺寸、文本和成品大小都通过了才验像素。转正时已解码过的原图不用再读。
         if (!orient) await chunks.verifyPixels();
-        const { png } = result;
-        // 仅在剥去大量冗余数据后复制小结果，避免下载链接长时间占用整张原图。
-        if (streamed && png.size <= portraitLimit && png.size * 4 <= job.image.size) result.png = await snapshot(png);
-        return result;
+        return detachCard(result, job.image, streamed);
     }
     const card = job.kind === 'open' ? await chunks.read() : undefined;
     // 完整源文件仅交给解码器，不能把其中的 EXIF、旧卡片或备注放进草稿。

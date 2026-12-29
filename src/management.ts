@@ -1,6 +1,6 @@
 import { button, icon, make, type Glyph } from './dom.js';
-import { api, current, linkedPreferences, linkFlags, links, type Lock } from './host.js';
-import { connectionConflicts, pendingExtras, recoverExtras, selectionPending, stillSameChat } from './connections.js';
+import { api, current, linkedPreferences, links, type Lock } from './host.js';
+import { chatLoading, connectionConflicts, matchesSelection, pendingExtras, recoverExtras, selectionPending, stillSameChat } from './connections.js';
 import { artwork, artUrl } from './art.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
@@ -34,10 +34,15 @@ function syncButton(s: Library, id: string, pop: HTMLDialogElement) {
     const ctx = api(), sameChat = stillSameChat(ctx), name = ctx.name1 ?? '';
     const command = name && ctx.SlashCommandParser?.commands?.['persona-sync'];
     const native = document.querySelector<HTMLElement>('#sync_name_button');
-    const ready = () => !selectionPending() && sameChat() && s.form.id === id && (api().name1 ?? '') === name;
+    const ready = () => {
+        const live = api();
+        return !selectionPending() && sameChat() && s.form.id === id && (live.name1 ?? '') === name &&
+            matchesSelection(id, live.powerUserSettings);
+    };
     const apply = () => void s.task(async () => {
         const active = await current();
         if (s.abort.signal.aborted || !s.modal.open) return;
+        if (chatLoading()) throw new Error('syncPending');
         if (active !== id || !ready()) {
             s.active = active;
             s.draw(true);
@@ -50,9 +55,12 @@ function syncButton(s: Library, id: string, pop: HTMLDialogElement) {
     });
     const action = button(s.tr('sync'), () => {
         pop.close();
+        if (chatLoading()) { s.note(s.tr('syncPending'), true); return; }
         s.guard(() => {
             if (!ready()) { s.note(s.tr('staleAction'), true); return; }
-            if (command) s.confirm(s.tr('syncConfirm').replace('{{name}}', () => name), s.tr('sync'), apply);
+            // 姓名可能相同，也可能含有替换符或宏。一次替换两个占位符，不再解释插入的文字。
+            if (command) s.confirm(s.tr('syncConfirm').replace(/{{(name|avatar)}}/g,
+                (_, key) => key === 'name' ? name : id), s.tr('sync'), apply);
             else apply();
         });
     }, 'swap');
@@ -63,8 +71,9 @@ function syncButton(s: Library, id: string, pop: HTMLDialogElement) {
 // 只有主动打开核对框才预览旧资料，卡册搜索、普通导出、ZIP 都不读取这里的内容。
 export function reviewExtras(s: Library) {
     const { id, base } = s.form;
-    const prefs = id && linkedPreferences(id);
-    const rows = pendingExtras(api());
+    const ctx = api();
+    const prefs = id && linkedPreferences(id, ctx);
+    const rows = pendingExtras(ctx);
     if (!rows.length) { s.note(s.tr('staleAction'), true); return; }
     const pop = s.popup(s.tr('reviewExtras'), 'pmx-tools');
     const select = make('select');
@@ -79,6 +88,7 @@ export function reviewExtras(s: Library) {
         const { cardInfo, illustration, favorite } = row.entry;
         const info = cardExtras(cardInfo?.notes, cardInfo?.tags);
         const art = illustration && artwork(row.id, { [row.id]: illustration });
+        if (row.entry.restoreConflict) preview.append(make('p', 'pmx-warning', s.tr('restoreConflict')));
         if (favorite) preview.append(make('span', 'pmx-muted', s.tr('wasFavorite')));
         if (info.notes) preview.append(make('p', 'pmx-read', info.notes));
         if (info.tags) preview.append(make('p', 'pmx-read', info.tags.join(' · ')));
@@ -102,6 +112,8 @@ export function reviewExtras(s: Library) {
     else if (s.dirty) pop.append(make('p', 'pmx-warning', s.tr('saveFirst')));
     else if (Object.hasOwn(prefs.cardInfo ?? {}, id) || Object.hasOwn(prefs.illustrations ?? {}, id)) {
         pop.append(make('p', 'pmx-warning', s.tr('extrasOccupied')));
+    } else if (!Object.hasOwn(ctx.powerUserSettings.persona_descriptions, id)) {
+        pop.append(make('p', 'pmx-warning', s.tr('extrasPending')));
     } else {
         const target = base.user.name + ' · ' + id;
         pop.append(make('h4', 'pmx-person-heading', target), button(s.tr('attachExtras'), () => {
@@ -331,8 +343,7 @@ export function editorTools(s: Library, area: HTMLTextAreaElement) {
     return row;
 }
 
-export function stateIcons(s: Library, id: string, context: ReturnType<typeof api>) {
-    const state = linkFlags(id, context);
+export function stateIcons(s: Library, state: Record<Lock, boolean>) {
     if (!state.default && !state.chat && !state.character) return null;
     const bar = make('span', 'pmx-indicators');
     const list: [Lock, Glyph][] = [['default', 'home'], ['character', 'user'], ['chat', 'lock']];

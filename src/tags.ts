@@ -1,4 +1,4 @@
-import { button, icon, make } from './dom.js';
+import { button, icon, make, preventModifiedEnter } from './dom.js';
 import { api, type Item } from './host.js';
 import type { Library } from './library.js';
 import { cardExtras, tagKey, tagLimit, tagsLimit } from './profile.js';
@@ -139,7 +139,7 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
 
     let lastInput = '';
     const buttons = new Map<string | null, HTMLButtonElement>();
-    const render = (refocus?: string | null) => {
+    const render = (refocus?: string | null, focusAt?: number) => {
         if (typeof refocus === 'string' && input.value === lastInput) {
             // 此时候选列表没变，只有这一项和「无标签」的选中状态可能变化。
             const current = buttons.get(refocus);
@@ -174,6 +174,7 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
                 b.setAttribute('aria-pressed', String(selected.has(entry.key)));
                 if (entry.count) b.append(make('small', '', String(entry.count)));
                 buttons.set(entry.key, b);
+                if (seen === focusAt) refocus = entry.key;
                 box.append(b);
             }
             if (box.childElementCount) options.append(make('div', 'pmx-tag-heading', s.tr(title)), box);
@@ -184,11 +185,19 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
             options.append(make('p', 'pmx-muted', s.tr(filter ? 'noMatchTags' : 'newTagHint')));
         }
         if (seen > visible) {
-            options.append(button(s.tr('moreTags'), () => { visible += 48; render(); }, 'caret', 'pmx-ghost'));
+            const more = button(s.tr('moreTags'), () => {
+                // 系统筛选项不占分页名额。只从即将移除的按钮交接焦点，搜索框和输入法不受影响。
+                const next = document.activeElement === more ? visible + 1 : undefined;
+                visible += 48;
+                render(undefined, next);
+            }, 'caret', 'pmx-ghost');
+            options.append(more);
         }
         options.hidden = !options.childElementCount;
         options.scrollTop = top;
-        if (refocus !== undefined) (buttons.get(refocus) ?? input).focus({ preventScroll: true });
+        if (refocus !== undefined || focusAt !== undefined) {
+            (refocus === undefined ? input : buttons.get(refocus) ?? input).focus({ preventScroll: true });
+        }
     };
 
     // 输入框同时用于搜索和新增。粘贴多项时整批校验，出错就保留输入，方便修正。
@@ -235,8 +244,9 @@ export function editTags(s: Library, filter: boolean, after: () => void) {
         }
         after();
     };
+    pop.onkeydown = preventModifiedEnter;
     input.onkeydown = e => {
-        if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+        if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.metaKey) return;
         e.preventDefault();
         if (!filter) { addTyped(); return; }
         const term = tagKey(input.value);

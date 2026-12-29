@@ -5,6 +5,12 @@ export function make<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', te
     return el;
 }
 
+// 选择器里的组合键不能顺手选中刚获得焦点的候选项。保留普通回车和输入法选词。
+export function preventModifiedEnter(event: KeyboardEvent) {
+    if (event.key === 'Enter' && (event.ctrlKey || event.altKey || event.metaKey) &&
+        !event.isComposing && event.keyCode !== 229) event.preventDefault();
+}
+
 // 浏览器接管下载后再释放地址，避免在 WebView 读取大件之前失效。
 export function downloadFile(file: Blob, name: string) {
     const link = make('a');

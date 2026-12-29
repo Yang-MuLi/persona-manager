@@ -1,7 +1,7 @@
-import type { Job, Output } from './worker.js';
+import type { Job, Output, Request } from './worker.js';
 
 // 只给可取消的读取设置截止时间。原生写入一旦开始，就要等宿主返回真实结果。
-export async function boundedRead<T>(control: AbortController, load: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function boundedRead<T>(control: AbortController, load: (signal: AbortSignal) => Promise<T>, timeout = 30000): Promise<T> {
     const signal = control.signal;
     if (signal.aborted) throw new Error('cancel');
     let timedOut = false;
@@ -10,7 +10,7 @@ export async function boundedRead<T>(control: AbortController, load: (signal: Ab
         stop = () => reject(new Error(timedOut ? 'readTimeout' : 'cancel'));
         signal.addEventListener('abort', stop, { once: true });
     });
-    const timer = setTimeout(() => { timedOut = true; control.abort(); }, 30000);
+    const timer = setTimeout(() => { timedOut = true; control.abort(); }, timeout);
     try { return await Promise.race([aborted, load(signal)]); }
     finally {
         clearTimeout(timer);
@@ -48,18 +48,25 @@ function newThread() {
 // 批量备份逐张处理，复用同一条线程。超时或失败时彻底回收，晚到的结果不能串到下一张卡。
 export function imageBatch() {
     let thread: Worker | undefined;
-    const close = () => { thread?.terminate(); thread = undefined; };
-    const save = async (job: Extract<Job, { kind: 'save' }>, signal: AbortSignal) => {
+    let previous: Blob | undefined;
+    const close = () => { thread?.terminate(); thread = previous = undefined; };
+    const save = async (job: Extract<Job, { kind: 'save' }>, signal: AbortSignal, keepImage = false) => {
         if (signal.aborted) throw new Error('cancel');
         thread ??= newThread();
-        try { return await background(job, signal, thread); }
-        catch (e) { close(); throw e; }
+        // 结构化克隆后线程内的 Blob 不再全等，在主线程核对同一个不可变对象。相同 URL 并不够。
+        const reuseImage = previous === job.image;
+        previous = undefined;
+        try {
+            const output = await background(keepImage || reuseImage ? { ...job, keepImage, reuseImage } : job, signal, thread);
+            if (keepImage) previous = job.image;
+            return output;
+        } catch (e) { close(); throw e; }
     };
     return { save, close };
 }
 
 // 空闲时不保留 Worker。Blob 本身不可变，传给后台线程不需要先复制全图到主线程。
-function background(job: Job, signal: AbortSignal, shared?: Worker): Promise<Output> {
+function background(job: Request, signal: AbortSignal, shared?: Worker): Promise<Output> {
     return new Promise((resolve, reject) => {
         if (signal.aborted) return reject(new Error('cancel'));
         const thread = shared ?? newThread();

@@ -10,6 +10,24 @@ type Listener = (first?: unknown, second?: string) => void;
 
 // 删除中断时，原版查询可能回退到第一条记录。等实际切换事件后再信任当前身份。
 export const unconfirmedSelection = new WeakSet<Settings>();
+const selected = new WeakMap<Settings, string>();
+
+export async function readAvatar(ctx = api()) {
+    const command = ctx.SlashCommandParser?.commands?.['persona-get'];
+    if (!command) throw new Error('hostVersion');
+    return command.callback({ field: 'avatar', return: 'pipe' }, '');
+}
+
+export function confirmSelection(settings: Settings, id: unknown) {
+    if (typeof id !== 'string' || !id) return;
+    if (selected.has(settings)) selected.set(settings, id);
+    unconfirmedSelection.delete(settings);
+}
+
+export function matchesSelection(id: string, settings: Settings) {
+    const last = selected.get(settings);
+    return !unconfirmedSelection.has(settings) && (!last || last === id) && Object.hasOwn(settings.personas, id);
+}
 
 // 1.20.1 的原版 JSON 可以复用任一头像 ID，恢复时还会跳过创建事件。
 // 随正常设置写入保存两边各 12 个随机字节。标记只用来核对归属，不能鉴别备份的来源。
@@ -40,13 +58,15 @@ const hasFields = (prefs: Prefs, id: string) => Object.hasOwn(prefs.cardInfo ?? 
 const writable = (details?: Details): details is Details =>
     !!details && typeof details === 'object' && !Array.isArray(details) && Object.isExtensible(details);
 
-// 旧 JSON 可能只有姓名。只在明确写入时补齐这一张，默认值与酒馆 1.20.1 切换人设时一致。
-export function ensureDescription(ctx: Context, id: string): Details {
+// 原版先登记姓名，等头像上传完才补描述，已有记录会跳过。收藏和关联旧资料都要留出这个空位。
+// 旧备份确实只有姓名时，用户主动编辑保存仍可补齐原版默认字段。
+export function ensureDescription(ctx: Context, id: string, pending?: 'favoritePending' | 'extrasPending'): Details {
     const { personas, persona_descriptions: rows } = ctx.powerUserSettings;
     if (!Object.hasOwn(personas, id)) throw new Error('missing');
     const details = own(rows, id);
     if (writable(details)) return details;
     if (details != null || !rows || !Object.isExtensible(rows)) throw new Error('invalidProfile');
+    if (pending) throw new Error(pending);
     const blank: Details = { description: '', position: 0, depth: 2, role: 0, lorebook: '', connections: [], title: '' };
     put(rows, id, blank);
     return blank;
@@ -55,6 +75,56 @@ export function ensureDescription(ctx: Context, id: string): Details {
 function waiting(prefs: Prefs, id: string) {
     const rows = own(prefs.unlinked, id);
     return Array.isArray(rows) ? rows : [];
+}
+
+// 酒馆分开恢复姓名和描述。两次选文件时，目标姓名可能都还在等前一张头像上传。
+// 仅为缺描述且有旧标记的资料核对备份。没出现异名的普通恢复仍按标记找回，允许正常改名。
+type RestoreCheck = { pending: number; first?: string; mixed?: true; marked?: string };
+const restoreChecks = new WeakMap<Unlinked, RestoreCheck>();
+export async function checkRestore(ctx: Context, file: Blob) {
+    const prefs = ctx.extensionSettings?.personaManager;
+    if (!prefs) return;
+    const { personas, persona_descriptions: rows } = ctx.powerUserSettings;
+    const ids = new Set([...Object.keys(prefs.owners ?? {}), ...Object.keys(prefs.unlinked ?? {})]);
+    const partial = [...ids].filter(id => !Object.hasOwn(rows, id));
+    if (!partial.length) return;
+    reconcileOwners(ctx, partial, 'verify');
+    const checks = partial.flatMap(id => waiting(prefs, id)
+        .filter(entry => typeof entry?.token === 'string' && entry.token && !entry.restoreConflict)
+        .map(entry => ({ id, entry, name: own(personas, id), check: restoreChecks.get(entry) ?? { pending: 0 } })));
+    if (!checks.length) return;
+    // 不和原生文件读取器并行展开超大 JSON。无法核对的资料保留在待确认列表。
+    if (file.size > 6 * 1024 * 1024) {
+        for (const { entry } of checks) entry.restoreName = null;
+        return;
+    }
+    for (const { entry, check } of checks) {
+        check.pending++;
+        restoreChecks.set(entry, check);
+    }
+    try {
+        const backup: Partial<Settings> = JSON.parse(await file.text());
+        for (const { id, entry, name, check } of checks) {
+            const incoming = own(backup?.personas, id);
+            const marked = nativeMark(own(backup?.persona_descriptions, id)) === entry.token;
+            if (typeof incoming !== 'string' || !incoming) {
+                if (marked && backup?.personas) entry.restoreName = null;
+                continue;
+            }
+            if (marked && entry.restoreName === null) entry.restoreName = incoming;
+            if (name) {
+                if (marked && incoming !== name) entry.restoreConflict = true;
+                continue;
+            }
+            check.first ??= incoming;
+            if (incoming !== check.first) check.mixed = true;
+            if (marked) check.marked = incoming;
+            // 文件读完的顺序不等于原版登记的顺序。差异留到实际认领时核对，跨重启也有效。
+            if (check.mixed && check.marked && entry.restoreName !== null) entry.restoreName = check.marked;
+        }
+    } finally {
+        for (const { check } of checks) check.pending--;
+    }
 }
 
 export function pendingExtras(ctx: Context) {
@@ -99,7 +169,7 @@ export function recoverExtras(ctx: Context, source: string, entry: Unlinked, id:
     if (!prefs || !waiting(prefs, source).includes(entry) || !Object.hasOwn(ctx.powerUserSettings.personas, id) ||
         typeof ctx.saveSettingsDebounced !== 'function') throw new Error('staleAction');
     if (hasFields(prefs, id)) throw new Error('extrasOccupied');
-    const details = ensureDescription(ctx, id);
+    const details = ensureDescription(ctx, id, 'extrasPending');
     const starred = new Set(Array.isArray(prefs.favorites) ? prefs.favorites : []);
     reattach(prefs, starred, source, entry, id, details);
     if (entry.favorite) prefs.favorites = [...starred];
@@ -158,10 +228,22 @@ export function reconcileOwners(ctx: Context, changed?: string[], mode: 'startup
             delete prefs.owners![id];
             if (mode === 'write' && token === mark && writable(details)) delete details.pmxIdentity;
         }
+        // 这一轮已有结果，别把同 ID 的另一轮恢复或后续正常改名当作文件重叠。
+        const queued = waiting(prefs, id);
+        if (details || mode === 'startup') for (const row of queued) {
+            if (restoreChecks.get(row)?.pending) continue;
+            restoreChecks.delete(row);
+            if (details && row?.restoreName && row.token !== mark) delete row.restoreName;
+        }
         // 先重启、再恢复自己备份时，只有同 ID 同标记才能自动找回。无标记绝不自动认领。
         if (!mark || !details) continue;
-        const matching = waiting(prefs, id).find(row => row?.token === mark);
-        if (!matching) continue;
+        const matching = queued.find(row => row?.token === mark && !row.restoreConflict && !restoreChecks.get(row)?.pending);
+        if (!matching || matching.restoreName === null) continue;
+        if (matching.restoreName !== undefined && matching.restoreName !== host.personas[id]) {
+            matching.restoreConflict = true;
+            delete matching.restoreName;
+            continue;
+        }
         reattach(prefs, starred, id, matching, id, details, mark);
         if (matching.favorite) changedStars = true;
     }
@@ -273,12 +355,27 @@ function snapshot(ctx: Context) {
 
 type Selection = { chat: NonNullable<ReturnType<typeof snapshot>>; id: string; control: AbortController };
 const pending = new WeakMap<Context['eventSource'], Selection>();
+const loadingChats = new WeakMap<Context['eventSource'], Map<string, number>>();
+// CHAT_CHANGED 开始时酒馆已复制监听列表。中途打开的卡册借用已有监听器，等原版查完头像。
+const chatReady = new WeakMap<Context['eventSource'], (ctx: Context) => void>();
+export function onChatReady(events: Context['eventSource'], signal: AbortSignal, callback: (ctx: Context) => void) {
+    if (!events || signal.aborted) return;
+    chatReady.set(events, callback);
+    signal.addEventListener('abort', () => {
+        if (chatReady.get(events) === callback) chatReady.delete(events);
+    }, { once: true });
+}
+
 export const selectionPending = () => pending.has(api().eventSource);
+export function chatLoading() {
+    const ctx = api();
+    return !!loadingChats.get(ctx.eventSource)?.has(ctx.getCurrentChatId?.() ?? '');
+}
 
 export function watchConnections(): () => void {
     const ctx = api(), { eventTypes: types, eventSource: events } = ctx;
     reconcileOwners(ctx);
-    if (!events?.on || !events.removeListener || (!types?.CHAT_CHANGED && !types?.CHARACTER_RENAMED)) return () => {};
+    if (!events?.on || !events.removeListener || !types) return () => {};
     const listeners: [string, Listener][] = [];
     function listen(event: string | undefined, action: Listener) {
         if (!event) return;
@@ -305,8 +402,24 @@ export function watchConnections(): () => void {
         cancel();
         previous = snapshot(api());
     }
-    listen(types.PERSONA_CHANGED, () => {
-        unconfirmedSelection.delete(api().powerUserSettings);
+    // 原版可能先等聊天锁保存完成才发删除通知。就绪时记下头像，期间不把第一张同名卡当成接替者。
+    const settings = ctx.powerUserSettings;
+    if (settings && types.PERSONA_DELETED && types.PERSONA_CHANGED) {
+        selected.set(settings, '');
+        if (Object.keys(settings.personas ?? {}).length) {
+            void readAvatar(ctx).then(id => {
+                if (!stopped && !selected.get(settings) && id) selected.set(settings, id);
+            }).catch(() => {}); // 读不到初始头像时，删除后等下一次真实选择。
+        }
+        listen(types.PERSONA_DELETED, data => {
+            if (stopped || !data || typeof data !== 'object' || !('avatarId' in data) || !data.avatarId) return;
+            const id = selected.get(settings);
+            if (!id || id === data.avatarId) unconfirmedSelection.add(settings);
+        });
+    }
+    listen(types.PERSONA_CHANGED, id => {
+        if (stopped) return;
+        confirmSelection(api().powerUserSettings, id);
         onSelection();
     });
     listen(types.PERSONA_LOCK_CHANGED, change => {
@@ -320,11 +433,28 @@ export function watchConnections(): () => void {
     });
     listen(types.PERSONA_SELECTION_REQUESTED, onSelection);
 
-    // 1.20.1 在单聊和群聊都装入新元数据后才发 CHAT_CHANGED。原生人设加载器只按聊天名去重。
+    // 1.20.1 按顺序等待 CHAT_CHANGED 监听器。原生加载器等头像时，新消息已经可见，
+    // 但当前人设可能仍属于上一段聊天。只在这段交接期间挡住同步，保留用户手选临时身份的能力。
+    const loading = new Map<string, number>();
+    if (types.CHAT_CHANGED && events.makeFirst) {
+        const begin = (name: unknown) => {
+            if (!stopped && typeof name === 'string' && name) loading.set(name, (loading.get(name) ?? 0) + 1);
+        };
+        loadingChats.set(events, loading);
+        events.makeFirst(types.CHAT_CHANGED, begin);
+        listeners.push([types.CHAT_CHANGED, begin]);
+    }
+    // 原生人设加载器只按聊天名去重。同名事件也可能嵌套，后一次完成不能提前解除前一次的保护。
     listen(types.CHAT_CHANGED, async name => {
         if (stopped) return;
+        if (typeof name === 'string' && loading.has(name)) {
+            const count = loading.get(name)!;
+            if (count === 1) loading.delete(name);
+            else loading.set(name, count - 1);
+        }
         const before = previous, host = api(), now = snapshot(host);
         previous = now?.name === name ? now : undefined;
+        if (previous) chatReady.get(events)?.(host);
         const running = pending.get(events);
         // 原版重载同一聊天时会换掉元数据对象。只在正式重载事件后接续同一候选的校验。
         if (running && previous && running.chat.target === previous.target && selectionId(host) === running.id) {
@@ -365,7 +495,10 @@ export function watchConnections(): () => void {
     });
 
     return () => {
+        if (stopped) return;
         stopped = true;
+        selected.delete(settings);
+        if (loadingChats.get(events) === loading) loadingChats.delete(events);
         cancel();
         previous = undefined;
         for (const [event, action] of listeners) events.removeListener(event, action);

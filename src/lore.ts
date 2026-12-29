@@ -56,22 +56,23 @@ const commandFlag = (x: unknown) => typeof x === 'string' && /^(true|false|on|of
 // Risu 导入器把 activationPercent 同时写进概率值与开关，0 表示跳过抽样。
 const probabilityFlag = (x: unknown) => typeof x === 'number' && x >= 0 && x <= 100 ? x !== 0 : bool(x);
 
-// 每个字段只登记一次卡片名、原生名和校验器，避免每条数据重复判断字段属于哪一类。
+// 第三项是酒馆 1.20.1 convertCharacterBook 的默认值，只用于核对旧副本，不写进导出结果。
 const fields = {
-    position: ['position', integer(7)], depth: ['depth', nonnegative], role: ['role', commandRole],
-    probability: ['probability', bounded(100)], useProbability: ['useProbability', probabilityFlag],
-    scan_depth: ['scanDepth', commandNumber], match_whole_words: ['matchWholeWords', commandFlag],
-    case_sensitive: ['caseSensitive', commandFlag], exclude_recursion: ['excludeRecursion', bool],
-    prevent_recursion: ['preventRecursion', bool], delay_until_recursion: ['delayUntilRecursion', recursion],
-    display_index: ['displayIndex', integer()], selectiveLogic: ['selectiveLogic', integer(3)],
-    group: ['group', text], group_weight: ['groupWeight', bounded(10000)], group_override: ['groupOverride', bool],
-    use_group_scoring: ['useGroupScoring', commandFlag], sticky: ['sticky', timedEffect], cooldown: ['cooldown', timedEffect], delay: ['delay', commandNumber],
-    match_persona_description: ['matchPersonaDescription', bool], match_character_description: ['matchCharacterDescription', bool],
-    match_scenario: ['matchScenario', bool], match_character_personality: ['matchCharacterPersonality', bool],
-    match_character_depth_prompt: ['matchCharacterDepthPrompt', bool], match_creator_notes: ['matchCreatorNotes', bool],
-    outlet_name: ['outletName', text], vectorized: ['vectorized', bool], ignore_budget: ['ignoreBudget', bool],
+    position: ['position', integer(7), null], depth: ['depth', nonnegative, 4], role: ['role', commandRole, 0],
+    probability: ['probability', bounded(100), 100], useProbability: ['useProbability', probabilityFlag, true],
+    scan_depth: ['scanDepth', commandNumber, null], match_whole_words: ['matchWholeWords', commandFlag, null],
+    case_sensitive: ['caseSensitive', commandFlag, null], exclude_recursion: ['excludeRecursion', bool, false],
+    prevent_recursion: ['preventRecursion', bool, false], delay_until_recursion: ['delayUntilRecursion', recursion, false],
+    display_index: ['displayIndex', integer(), null], selectiveLogic: ['selectiveLogic', integer(3), 0],
+    group: ['group', text, ''], group_weight: ['groupWeight', bounded(10000), 100], group_override: ['groupOverride', bool, false],
+    use_group_scoring: ['useGroupScoring', commandFlag, null], sticky: ['sticky', timedEffect, null],
+    cooldown: ['cooldown', timedEffect, null], delay: ['delay', commandNumber, null],
+    match_persona_description: ['matchPersonaDescription', bool, false], match_character_description: ['matchCharacterDescription', bool, false],
+    match_scenario: ['matchScenario', bool, false], match_character_personality: ['matchCharacterPersonality', bool, false],
+    match_character_depth_prompt: ['matchCharacterDepthPrompt', bool, false], match_creator_notes: ['matchCreatorNotes', bool, false],
+    outlet_name: ['outletName', text, ''], vectorized: ['vectorized', bool, false], ignore_budget: ['ignoreBudget', bool, false],
 } as const;
-const options = Object.entries(fields).map(([field, [local, read]]) => ({ field, local, read }));
+const options = Object.entries(fields).map(([field, [local, read, fallback]]) => ({ field, local, read, fallback }));
 
 function isNativeRow(e: Row, keyed: boolean) {
     if (e.keys == null) return keyed || 'key' in e || 'uid' in e || 'disable' in e;
@@ -107,13 +108,45 @@ export function prepareNativeEntries(native: Record<string, NativeEntry>, source
     }
 }
 
-function sameOptions(old: Row, current: Row) {
-    for (const field in current) {
-        if (current[field] !== old[field] && Object.hasOwn(fields, field)) return false;
-    }
-    // 排序只改显示序号，不以缺少 display_index 推断是否换了条目。
-    for (const field in old) {
-        if (field !== 'display_index' && current[field] === undefined && Object.hasOwn(fields, field)) return false;
+// 触发类型是多选框。编辑器可能按选项顺序重排，扫描器只检查是否包含当前类型。
+function sameTriggers(a: unknown, b: unknown) {
+    if (a === b) return true;
+    const left = Array.isArray(a) ? a : [], right = Array.isArray(b) ? b : [];
+    if (!left.length || !right.length) return left.length === right.length;
+    const selected = new Set(left);
+    return selected.size === new Set(right).size && right.every(value => selected.has(value));
+}
+
+function sameOptions(old: Row, current: Row, expanded: boolean) {
+    const original = row(old.extensions);
+    const mirror = current.extensions == null ? null : row(current.extensions);
+    // 本地自动化、触发类型和角色筛选只用于排除不同来源，不能把它们放进可分享的字段表。
+    const automation = original.automation_id ?? '';
+    if (mirror && ((mirror.automation_id ?? '') !== automation || !sameTriggers(original.triggers, mirror.triggers))) return false;
+    if (current.automationId != null && current.automationId !== automation) return false;
+    if (current.triggers != null && !sameTriggers(original.triggers, current.triggers)) return false;
+    // convertCharacterBook 不导入角色筛选，旧版的 names/tags 也会被酒馆迁移成数组。
+    const filter = current.characterFilter;
+    const { names, tags } = row(filter);
+    if ((Array.isArray(filter) && filter.length) || (Array.isArray(names) && names.length) ||
+        (Array.isArray(tags) && tags.length)) return false;
+    const position = original.position ?? (old.position === 'before_char' ? 0 : 1);
+    for (const { field, local, read, fallback } of options) {
+        if (local === 'displayIndex') continue;
+        // 移入的条目可能带着另一份扩展。即使扩展相同，编辑器实际使用的顶层值仍可能不同。
+        if (mirror && mirror[field] !== original[field]) return false;
+        const value = current[local];
+        if (value === undefined) continue; // 旧版精简书可能仅保留嵌套设置。
+        const expected = local === 'position' ? position : original[field] ?? fallback;
+        if (value === expected) continue;
+        if (local === 'useProbability' && expanded) continue;
+        // 非深度位置打开编辑器后 role 会变成 null，空计时框也可能写成数值 0。
+        if (local === 'role' && value === null && (position !== 4 || expected === 0)) continue;
+        if ((local === 'sticky' || local === 'cooldown' || local === 'delay') && (value ?? 0) === (expected ?? 0)) continue;
+        if (local === 'delayUntilRecursion' && recursion(value) !== undefined && recursion(expected) !== undefined &&
+            Number(value) === Number(expected)) continue;
+        const actual = read(value);
+        if (actual === undefined || actual !== read(expected)) return false;
     }
     return true;
 }
@@ -124,13 +157,18 @@ function sameEntry(old: Row, current: Row, keys: string[], secondary: string[]) 
     // 原生编辑器按 uid 同步和删除副本。旧书只有 id，跨书移动和复制可能复用已删编号。
     if (old.uid !== undefined) return old.uid === current.uid;
     if (old.content !== current.content || label(old.comment) !== label(current.comment)) return false;
-    if (typeof old.enabled === 'boolean' && old.enabled === current.disable) return false;
-    if (typeof old.constant === 'boolean' && typeof current.constant === 'boolean' && old.constant !== current.constant) return false;
-    if (typeof old.selective === 'boolean' && typeof current.selective === 'boolean' && old.selective !== current.selective) return false;
-    if (typeof old.insertion_order === 'number' && typeof current.order === 'number' && old.insertion_order !== current.order) return false;
-    // 导入副本保留在 extensions，原生编辑另写顶层。复制另一条时，原有字段也可能消失。
-    if (current.extensions != null && !sameOptions(row(old.extensions), row(current.extensions))) return false;
-    return sameWords(old.keys, keys) && sameWords(old.secondary_keys, secondary);
+    // 1.20.1 转换时三个缺省开关均为假。展开编辑器后会强制打开选择性和概率，并给空计时框填零。
+    const expanded = current.selective === true && current.useProbability === true && current.addMemo === true &&
+        current.sticky != null && current.cooldown != null && current.delay != null &&
+        (current.position === 4 || current.role === null);
+    if (typeof current.disable === 'boolean' && current.disable !== !old.enabled) return false;
+    if (typeof current.constant === 'boolean' && current.constant !== !!old.constant) return false;
+    if (typeof current.selective === 'boolean' && current.selective !== !!old.selective && !expanded) return false;
+    // 旧卡没有顺序时，原生模板填 100，空数值框写 0。精简旧书可能完全省略当前值。
+    if (typeof current.order === 'number' && current.order !== old.insertion_order &&
+        !(typeof old.insertion_order === 'string' && current.order === Number(old.insertion_order)) &&
+        !(old.insertion_order == null && (current.order === 100 || current.order === 0))) return false;
+    return sameWords(old.keys, keys) && sameWords(old.secondary_keys, secondary) && sameOptions(old, current, expanded);
 }
 
 function originalEntries(original: Row, live: Row) {

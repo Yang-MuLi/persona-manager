@@ -808,3 +808,132 @@ test('external cards cannot smuggle invalid rectangles or storage paths into a p
     meta.version = 2;
     assert.equal(extract(card).backupFrame, undefined);
 });
+
+for (const stalled of ['book', 'full', 'cover', 'both']) {
+    test('a stalled optional ' + stalled + ' leaves time to package the remaining sources', async t => {
+        const { run, refs, state } = setup(t, { 'a.png': '春日', 'c.png': '冬日' });
+        refs['a.png'] = { ...art, scaled: true };
+        state.photos.set(cover, picture);
+        state.photos.set(avatar('a.png'), png());
+        if (stalled === 'cover') state.photos.delete(full);
+        const real = fetch, time = globalThis.setTimeout, hung = [];
+        // Expire only the optional read deadlines. A broken server need not reject on abort.
+        replace(t, 'setTimeout', (fn, ms, ...args) => time(fn, ms > 10000 && ms < 30000 ? 20 : ms, ...args));
+        replace(t, 'fetch', (url, options) => {
+            if ((stalled === 'book' && url === '/api/worldinfo/get') ||
+                ((stalled === 'full' || stalled === 'both') && url === full) ||
+                ((stalled === 'cover' || stalled === 'both') && url === cover)) {
+                hung.push(options.signal);
+                return new Promise(() => {});
+            }
+            return real(url, options);
+        });
+        const { blob, count, issues } = await run();
+        assert.equal(count, 2);
+        assert.equal(hung.length, stalled === 'both' ? 2 : 1);
+        assert.ok(hung.every(s => s.aborted));
+        const [a, b] = await read(blob);
+        assert.equal(b.card.profile.name, '冬日');
+        assert.equal(a.card.profile.name, '春日');
+        assert.equal(!!a.card.book, stalled !== 'book');
+        assert.equal(!!a.card.backupFrame, ['book', 'full'].includes(stalled));
+        assert.deepEqual(issues.map(x => [x.code, x.filename]), [[
+            stalled === 'book' ? 'backupNoBook' : stalled === 'full' ? 'backupReduced' : 'backupNoArt', a.name,
+        ]]);
+    });
+}
+
+test('the last readable full image survives a combined size overflow when the cover and portrait are missing', async t => {
+    const { run, state, refs, host } = setup(t, { 'a.png': '春日' });
+    const crop = { x: 2010, y: 1950, size: 1200 };
+    refs['a.png'] = { ...art, scaled: true, width: 3340, height: 3340, crop };
+    state.photos.set(full, solidPng(3340, 3340, 0));
+    host.loadWorldInfo = async () => ({ entries: [{ uid: 0, key: ['海图'], content: '月'.repeat(27000) }] });
+    const { blob, issues } = await run();
+    const [{ card }] = await read(blob);
+    assert.deepEqual(card.backupFrame, { width: 3340, height: 3340, crop });
+    assert.equal(card.book, undefined);
+    assert.deepEqual(issues.map(x => x.code), ['backupNoBook']);
+    assert.deepEqual(state.calls, [full, cover, avatar('a.png')]);
+    assert.deepEqual(state.heads, []);
+});
+
+test('consecutive immutable PNG references share one pixel check, never the profile, book or crop', async t => {
+    const { run, state, host } = setup(t, { 'a.png': '甲', 'b.png': '乙' });
+    host.powerUserSettings.persona_descriptions['b.png'].lorebook = '';
+    const inflate = DecompressionStream;
+    let decodes = 0;
+    replace(t, 'DecompressionStream', class extends inflate {
+        constructor(type) { super(type); decodes++; }
+    });
+    // The worker bridge must not depend on Blob identity after structured clone.
+    state.intercept = data => { void globalThis.onmessage({ data: structuredClone(data) }); return true; };
+    const { blob, issues } = await run();
+    assert.deepEqual(issues, []);
+    assert.equal(decodes, 1);
+    const [a, b] = await read(blob);
+    assert.deepEqual(a.card.backupFrame, frame);
+    assert.deepEqual(b.card.backupFrame.crop, { x: 0, y: 1, size: 2 });
+    assert.deepEqual([a.card.profile.title, b.card.profile.title], ['一', '二']);
+    assert.ok(a.card.book);
+    assert.equal(b.card.book, undefined);
+    assert.deepEqual(state.calls, [full]);
+    // Same path, fresh batch: a changed or corrupt source must be checked again.
+    state.photos.set(full, png([], 8));
+    const changed = await run();
+    assert.equal(changed.count, 0);
+    assert.equal(changed.issues.length, 2);
+});
+
+test('a different size record never borrows the previous art verification', async t => {
+    const { run, refs, state } = setup(t, { 'a.png': '甲', 'b.png': '乙' });
+    refs['b.png'] = { ...art, width: 5 };
+    state.photos.set(avatar('b.png'), png());
+    const { blob, issues } = await run();
+    assert.deepEqual(issues.map(row => [row.name, row.code]), [['乙', 'backupNoArt']]);
+    const [a, b] = await read(blob);
+    assert.deepEqual(a.card.backupFrame, frame);
+    assert.equal(b.card.backupFrame, undefined);
+});
+
+for (const failure of ['lateBook', 'oversizeBook']) {
+    test('the cover remains available after a book failure and an unusable full image: ' + failure, async t => {
+        const { run, state, refs, host } = setup(t, { 'a.png': '春日' });
+        refs['a.png'] = { ...art, scaled: true, width: 3340, height: 3340 };
+        state.photos.set(cover, solidPng(1024, 1024));
+        const real = fetch, later = globalThis.setTimeout;
+        if (failure === 'lateBook') {
+            // Valid file with the wrong dimensions. Simulate reaching the book deadline before checking it.
+            const now = performance.now();
+            let delta = 0;
+            t.mock.method(performance, 'now', () => now + delta);
+            replace(t, 'setTimeout', (fn, ms, ...args) => ms > 10000 && ms < 30000 ?
+                later(() => { delta = ms + 1; fn(...args); }, 20) : later(fn, ms, ...args));
+            replace(t, 'fetch', (url, options) => url === '/api/worldinfo/get' ? new Promise(() => {}) : real(url, options));
+        } else {
+            state.photos.set(full, solidPng(3340, 3340, 0));
+            host.powerUserSettings.persona_descriptions['a.png'].description = '山'.repeat(27000);
+            host.loadWorldInfo = async () => ({ entries: [{ uid: 0, key: ['图'], content: '月'.repeat(2100000) }] });
+        }
+        const { blob, issues, count } = await run();
+        assert.equal(count, 1);
+        const [entry] = await read(blob);
+        assert.deepEqual(issues.map(x => x.code), ['backupNoBook', 'backupReduced']);
+        assert.equal(entry.card.backupFrame.width, 1024);
+        assert.equal(entry.card.book, undefined);
+        assert.deepEqual(state.calls, [full, cover]);
+    });
+}
+
+test('reused streamed PNGs also detach tiny cards from a large source Blob', async t => {
+    const { state, run } = setup(t, { 'a.png': '甲', 'b.png': '乙' });
+    state.photos.set(full, png([chunk('aaAa', Buffer.alloc(8 * 1024 * 1024))]));
+    const bytes = t.mock.method(Blob.prototype, 'arrayBuffer');
+    const result = await run();
+    assert.deepEqual(result.issues, []);
+    assert.equal(result.count, 2);
+    // Every output is small enough for a detached snapshot, including the second card.
+    const snapshots = bytes.mock.calls.filter(call => call.this.type === 'image/png' && call.this.size < 10000);
+    assert.equal(snapshots.length, 2);
+    assert.deepEqual((await read(result.blob)).map(x => x.card.profile.name), ['甲', '乙']);
+});

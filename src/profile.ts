@@ -33,7 +33,9 @@ export type Extract = {
     profile: Profile;
     personality: string;
     personalitySkipped?: boolean;
+    sameAfterSwap?: boolean;
     extrasLimited?: boolean;
+    legacyExtras?: boolean;
     format: 'V1' | 'V2' | 'V3';
     fromManager: boolean;
     book?: Book;
@@ -133,6 +135,11 @@ function frameOf(value: unknown): BackupFrame | undefined {
     return { width, height, crop: { x, y, size } };
 }
 
+// 仅比较时模拟文本框的换行规则。原文的空白、换行编码和非姓名宏都要保留。
+function comparisonText(value: string) {
+    return value.trim().replace(/\r\n?/g, '\n');
+}
+
 export function extract(input: unknown): Extract {
     const envelope = record(input);
     const declared = envelope.spec === 'chara_card_v2' || envelope.spec === 'chara_card_v3';
@@ -156,12 +163,23 @@ export function extract(input: unknown): Extract {
     const conflict = Object.hasOwn(envelope, 'name') && str(envelope.name).trim() !== name;
     const legacy = nested && (!hasName || conflict) ? {} : envelope;
     const legacyNotes = legacy.creatorcomment ?? legacy.creator_notes;
-    const notes = nested ? source.creator_notes ?? source.creatorcomment ?? legacyNotes : legacyNotes;
+    const innerNotes = source.creator_notes ?? source.creatorcomment;
+    const notes = nested ? innerNotes ?? legacyNotes : legacyNotes;
     const { limited, ...extras } = cardExtras(notes, source.tags ?? legacy.tags);
+    // 缺字段的旧卡照常兼容。只有显式 null 使外层资料重新出现时，才在预览里提醒核对。
+    const legacyExtras = nested && (
+        (extras.notes && innerNotes == null && (source.creator_notes === null || source.creatorcomment === null)) ||
+        (extras.tags && source.tags === null));
     if (name.length > 160) throw new Error('longName');
     if (title.length > 300 || body.length > 256000) {
         throw new Error('tooMuchText');
     }
+    const personalityText = personality.length <= 256000 ? comparisonText(personality) : '';
+    const descriptionText = personalityText ? comparisonText(body) : '';
+    const distinct = personalityText !== descriptionText;
+    // 对调姓名宏会统一宏名大小写。取消对调后若两段仍有区别，允许用户照原文合并。
+    const sameAfterSwap = distinct && personalityText.length === descriptionText.length &&
+        personalityText.includes('{{') && descriptionText.includes('{{') && turn(personalityText) === turn(descriptionText);
     let book: Book | undefined;
     let brokenBook = false;
     if (source.character_book != null) {
@@ -171,7 +189,9 @@ export function extract(input: unknown): Extract {
     return {
         profile: { name, body, title, ...extras, ...placement(ours ? meta.position : 0, ours ? meta.depth : 2, ours ? meta.role : 0) },
         ...(limited ? { extrasLimited: true } : {}),
-        personality: personality.length > 256000 || personality.trim() === body.trim() ? '' : personality,
+        ...(legacyExtras ? { legacyExtras: true } : {}),
+        personality: distinct ? personality : '',
+        ...(sameAfterSwap ? { sameAfterSwap: true } : {}),
         ...(personality.length > 256000 ? { personalitySkipped: true } : {}),
         format,
         fromManager: ours,
@@ -183,7 +203,7 @@ export function extract(input: unknown): Extract {
 
 export function selectText(card: Extract, includePersonality: boolean, swap: boolean): string {
     const body = card.profile.body;
-    const value = includePersonality && card.personality.trim()
+    const value = includePersonality && !(swap && card.sameAfterSwap) && card.personality.trim()
         ? (body.trim() ? body + '\n\n' : '') + card.personality : body;
     if (value.length > 256000) throw new Error('tooMuchText');
     return swap ? turn(value) : value;
@@ -216,10 +236,11 @@ export function forCharacter(person: Profile, book?: Book, frame?: BackupFrame) 
 }
 
 const reservedName = /^(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)\d) *(?:\.|$)/i;
-// 酒馆还会把角色姓名当作文件名清理。保留原名给本地 PNG，只在交给角色列表前提示。
+// 酒馆从卡内姓名重新生成文件名。预警与下载共用字节余量，给 .png、重名编号和临时文件后缀留空间。
+const fileStemBytes = 228;
 export function mayRenameCharacter(name: string) {
     return /[<>:"/\\|?*\x00-\x1f\x80-\x9f]|[. ]$/.test(name) || reservedName.test(name) ||
-        (name.length > 63 && new TextEncoder().encode(name).length > 255);
+        (name.length * 3 > fileStemBytes && new TextEncoder().encode(name).length > fileStemBytes);
 }
 
 export function fileLabel(name: string): string {
@@ -230,7 +251,7 @@ export function fileLabel(name: string): string {
     let stem = '', bytes = 0;
     for (const char of clean) {
         bytes += utf8.encode(char).length;
-        if (bytes > 228 || stem.length + char.length > 90) break;
+        if (bytes > fileStemBytes || stem.length + char.length > 90) break;
         stem += char;
     }
     // 点号间的全角空格、不换行空格也要一起去掉，避免给 ZIP 留下纯空白文件名。

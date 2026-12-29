@@ -1,6 +1,6 @@
 import { button, icon, make } from './dom.js';
 import { artwork, artUrl } from './art.js';
-import { api, favoriteIds, hasSameName, linkedPreferences, portrait, remember, sameNameNumbers, setSort, worlds, type Item } from './host.js';
+import { api, favoriteIds, hasSameName, linkedPreferences, linkFlags, portrait, remember, sameNameNumbers, setSort, worlds, type Item } from './host.js';
 import { actions, bookButton, editorTools, reviewExtras, stateIcons, tools } from './management.js';
 import { pendingExtras } from './connections.js';
 import type { Label } from './labels.js';
@@ -204,6 +204,15 @@ function tile(s: Library, item: Item, context: ReturnType<typeof api>, number?: 
     updateStar();
     const use = button('', () => s.switchTo(item), undefined, 'pmx-switch', true);
     let marks: HTMLElement | null;
+    let flags: ReturnType<typeof linkFlags> | undefined;
+    const updateLocks = (ctx: ReturnType<typeof api>) => {
+        const next = linkFlags(id, ctx);
+        if (flags && flags.chat === next.chat && flags.default === next.default && flags.character === next.character) return;
+        flags = next;
+        marks?.remove();
+        marks = stateIcons(s, next);
+        if (marks) cover.append(marks);
+    };
     const updateActive = (ctx: ReturnType<typeof api>) => {
         const active = s.active === id;
         tile.classList.toggle('is-active', active);
@@ -213,14 +222,12 @@ function tile(s: Library, item: Item, context: ReturnType<typeof api>, number?: 
         use.title = s.tr(active ? 'active' : 'use') + ' · ' + name;
         use.setAttribute('aria-label', use.title);
         use.replaceChildren(icon(active ? 'check' : 'swap'));
-        marks?.remove();
-        marks = stateIcons(s, id, ctx);
-        if (marks) cover.append(marks);
+        updateLocks(ctx);
     };
     updateActive(context);
     const view = button(s.tr('viewArt') + ' · ' + name, () => s.showArtwork(id), 'expand', 'pmx-view-art', true);
     tile.append(select, pin, view, use);
-    return { root: tile, updateActive };
+    return { root: tile, updateActive, updateLocks };
 }
 
 // 搜索只保留当前筛选的一组索引。长正文按总字数分批，给输入法和滚动让出主线程。
@@ -492,6 +499,10 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
         visible.get(previous)?.updateActive(ctx);
         visible.get(s.active)?.updateActive(ctx);
     };
+    const updateLocks = () => {
+        const ctx = api();
+        for (const card of visible.values()) card.updateLocks(ctx);
+    };
     let results = items;
     let marked: HTMLElement | undefined;
     let timer = 0, revision = 0, frame = 0;
@@ -700,7 +711,7 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
             ...(pending && { pending }),
         };
     };
-    return { root: aside, select, updateActive, dispose, place, restoreScroll, favorite: fav, sort: dir };
+    return { root: aside, select, updateActive, updateLocks, dispose, place, restoreScroll, favorite: fav, sort: dir };
 }
 
 function sourceOptions(s: Library) {
@@ -732,15 +743,17 @@ function sourceOptions(s: Library) {
             s.confirm(s.tr('manual'), s.tr('extract'), apply);
         } else apply();
     };
-    if (card.personality) row.append(choice(s.tr('personality'), f.withPersonality, cb => toggle('withPersonality', cb)));
+    const canMerge = card.personality && !(f.swap && card.sameAfterSwap);
+    if (canMerge) row.append(choice(s.tr('personality'), f.withPersonality, cb => toggle('withPersonality', cb)));
     row.append(choice(s.tr('swap'), f.swap, cb => toggle('swap', cb), f.swapLocked));
     region.append(row, make('p', 'pmx-muted', s.tr('automatic')));
     if (f.swapLocked) region.append(make('p', 'pmx-warning', s.tr('swapLocked')));
-    if (card.personalitySkipped || (card.personality && !f.withPersonality && card.profile.body.trim() &&
+    if (card.personalitySkipped || (canMerge && !f.withPersonality && card.profile.body.trim() &&
         card.profile.body.length + card.personality.length + 2 > 256000)) {
         region.append(make('p', 'pmx-warning', s.tr('personalitySkipped')));
     }
     if (card.extrasLimited) region.append(make('p', 'pmx-warning', s.tr('extrasLimited')));
+    if (card.legacyExtras) region.append(make('p', 'pmx-warning', s.tr('legacyExtras')));
     if (card.brokenBook) region.append(make('p', 'pmx-warning', s.tr('brokenBook')));
     return region;
 }
@@ -833,9 +846,17 @@ function identity(s: Library) {
     title.autocomplete = 'off';
     title.value = f.user.title;
     title.placeholder = s.tr('optional');
-    const duplicate = make('p', 'pmx-warning', s.tr('duplicateName'));
+    const warning = make('p', 'pmx-warning');
+    warning.id = 'pmx-name-warning';
     const checkName = () => {
-        duplicate.hidden = !!f.id || !hasSameName(s.items, name.value);
+        // 单行输入框会隐藏导入姓名中的换行，校验使用的仍是草稿里的原文。
+        const hidden = /[\x00-\x1f]/.test(f.user.name);
+        warning.hidden = !hidden && (!!f.id || !hasSameName(s.items, name.value));
+        warning.textContent = s.tr(hidden ? 'hiddenName' : 'duplicateName');
+        if (hidden) name.setAttribute('aria-invalid', 'true');
+        else name.removeAttribute('aria-invalid');
+        if (warning.hidden) name.removeAttribute('aria-describedby');
+        else name.setAttribute('aria-describedby', warning.id);
     };
     checkName();
     name.oninput = () => { f.user.name = name.value; checkName(); s.change(); };
@@ -847,7 +868,7 @@ function identity(s: Library) {
         const more = button(s.tr('actions'), () => actions(s, id), 'menu', 'pmx-more-actions', true);
         top.append(more);
     }
-    stack.append(top, field(s.tr('title'), title), duplicate);
+    stack.append(top, field(s.tr('title'), title), warning);
     if (art || f.id) {
         const artTools = make('div', 'pmx-line pmx-art-tools');
         artTools.append(button(s.tr('viewArt'), () => s.showArtwork(f.id), 'expand', 'pmx-ghost'));
@@ -1037,6 +1058,7 @@ function advanced(s: Library) {
 export function drawEditor(s: Library) {
     const f = s.form;
     const edit = make('section', 'pmx-editor');
+    edit.setAttribute('aria-label', s.tr('profile'));
     s.panel.classList.toggle('pmx-dirty', s.dirty);
     const scroll = make('div', 'pmx-scroll');
     const area = make('textarea');

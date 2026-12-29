@@ -1,5 +1,5 @@
 import { button } from './dom.js';
-import { clearExtras, verifyOwner, watchConnections } from './connections.js';
+import { checkRestore, clearExtras, verifyOwner, watchConnections } from './connections.js';
 import { Translations } from './labels.js';
 
 let drawerEntry: HTMLButtonElement | undefined;
@@ -105,9 +105,17 @@ export function watchArtwork() {
     };
     const onCreate = (data: unknown) => sync(data, true);
     const onDelete = (data: unknown) => sync(data, false);
+    const restore = typeof document !== 'undefined' && document.querySelector<HTMLInputElement>('#personas_restore_input');
+    const inspect = () => {
+        const file = restore && restore.files?.[0];
+        // 只观察原版选择的文件。格式错误由原版提示，不接管或重发它的恢复请求。
+        if (file) void checkRestore(window.SillyTavern.getContext(), file).catch(() => {});
+    };
+    if (restore) restore.addEventListener('change', inspect, { capture: true });
     if (added) eventSource.on(added, onCreate);
     if (removed) eventSource.on(removed, onDelete);
     return () => {
+        if (restore) restore.removeEventListener('change', inspect, { capture: true });
         if (added) eventSource.removeListener(added, onCreate);
         if (removed) eventSource.removeListener(removed, onDelete);
     };
