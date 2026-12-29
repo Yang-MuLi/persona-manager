@@ -30,7 +30,8 @@ SillyTavern 的用户设定管理扩展。以酒馆原生 Persona 为数据源�
 - **管理**　搜索姓名、称号、标签、创作者注释和描述，可按姓名排序、分页、收藏或切换列表与网格。同名卡片会显示编号和称号，没有称号时优先显示绑定的书名，其次显示标签。卡册和备份警告沿用同一套编号，编号不写进人设。窄屏下带着未保存的草稿返回列表，点「继续编辑草稿」就能回来，即使搜索结果为空也能继续编辑。草稿在当前管理窗口内保留。新建时可选「存为新人设」或「保存并使用」。卡册删空后，新建第一张人设时若切过聊天，请查看使用中标记，必要时点「切换身份」。
 - **编辑与还原**　展开编辑里按 Esc 或点右上角的 ×，如有未应用的文字会先询问。点「取消」直接退出展开框，点「应用」把文字带回主草稿。撤销全部改动后可直接导出。保存已有卡片时保留搜索、收藏和标签筛选，改名后会跟到卡片所在页。卡片不再符合条件时，详情里会说明原因。
 - **单人设操作**　姓名右边的「…」提供复制、删除和关联信息。使用中的人设还可更换头像、同步历史用户消息的名字和头像、设置默认人设、绑定角色或群组及锁定聊天。「同步聊天姓名」在进入聊天后才可用。酒馆自身的绑定规则继续生效。 若原版恢复后同一对象出现多条独占关联，菜单会提示冲突。请核对后手动选择保留哪条。
-- **聊天与保存**　切换聊天后，请等当前人设载入再同步。同步会改写本聊天中所有用户消息的姓名和头像。在确认框里核对姓名和头像文件名后再继续。酒馆通知聊天切换后，管理器会暂停同步，直到原生人设加载完成。若「保存并使用」期间切换了聊天，资料仍可保存，管理器会停止切换身份。复制中断后，请留在同一张副本上重试。若提示已保留头像草稿，点「保存」即可补传。若仍提示头像未确认，请在副本上补齐头像后再使用。
+- **同名聊天**　如果切换角色或群聊后，酒馆因聊天同名而跳过了多个人设的选择框，管理器会提醒一次。发言前点顶部笑脸，核对勾号或手动切换人设。选人时若离开了原聊天，旧答复会失效。若原候选不包含新身份，酒馆仍可能使用默认人设。看到提醒请核对身份与聊天锁。
+- **聊天与保存**　切换聊天后，请等当前人设载入再同步。同步会改写本聊天中所有用户消息的姓名和头像。在确认框里核对姓名和头像文件名后再继续。酒馆通知聊天切换后，管理器会暂停同步，直到原生人设加载完成。若「保存并使用」期间切换了聊天，资料仍可保存，管理器会停止切换身份。若切换前姓名、描述、世界书或注入设置在别处有改动，管理器会保留独立的编辑，显示最新资料供核对。核对后可再点「切换身份」。复制中断后，请留在同一张副本上重试。若提示已保留头像草稿，点「保存」即可补传。若仍提示头像未确认，请在副本上补齐头像后再使用。
 - **同时编辑**　打开卡册时，使用中标记会跟随酒馆的身份切换，正在编辑的草稿留在原卡。改名和修改其他原生字段可能分步生效。遇到冲突请先复制草稿，再重新打开卡册核对。改名后如果刷新中断，请核对姓名再重试。原版恢复期间，只有姓名、还没有描述记录的卡会暂缓收藏和关联旧资料。旧资料仍可预览。请等恢复完成后再操作。看到「卡册已更新」时，先核对更新后的卡片，再点一次。若旧备份确实只有姓名，可先编辑并保存这张卡，补齐原版默认字段。
 - **全局工具**　右上角的滑杆按钮提供使用统计、PNG 批量备份、原版恢复、图片建卡、切换通知、多重关联、自动锁定与原版面板。Shift 点击顶部笑脸可以直接打开原版，其他扩展加在原版面板上的控件也可在这里使用。
 - **大卡册与大文件**　输入法选词结束后再搜索。大分页会随滚动加载更多卡片。读取较慢时点「取消读取」或按 Esc，当前草稿会保留。保存和写入操作开始后，请等酒馆返回结果。
@@ -44,6 +45,7 @@ SillyTavern 的用户设定管理扩展。以酒馆原生 Persona 为数据源�
 - 点搜索栏旁的标签图标，选择一个或多个标签后点「应用」。只显示同时拥有这些标签的人设。「系统筛选」下的「未添加任何标签」只找没有标签的人设。自己创建的「无标签」仍在「卡册标签」下。标签筛选可叠加搜索和收藏，点筛选条的 × 可清除标签条件。
 - 角色卡内的标签自动带入。「从角色列表提取」还会把该角色在酒馆的本地标签列为候选，点选才加入人设。管理器按人设头像 ID 将注释与标签单独保存在账号扩展设置中，不修改酒馆原有的角色标签或文件夹。
 - 原版恢复可能重用任何头像文件名。对带收藏、注释、标签或立绘的人设，管理器在原生描述记录和本账号扩展设置里各放一个相同的随机标记。改名不影响标记，原版 JSON 会带上它，PNG 不会。停用期间删除后再恢复自己的原版备份，若同一 ID 的标记吻合，留在本账号的资料会重新关联。扩展启用时主动删除人设会照常解除关联，原版 JSON 本身不含这些资料。
+- **核对恢复内容**　原版 JSON 按头像文件名分开合并姓名和正文。请一次完成一份恢复。恢复期间不要另存原版备份或切换身份。若发现姓名与描述来源可能不一致，管理器会先隔离旧资料，暂停该卡的复制和导出，批量备份会列出跳过的卡。请对照原件核实头像、姓名、正文、称号和世界书，必要时先改好并保存，再点「核对恢复内容」。确认不会自动取回旧注释、标签或立绘。管理器无法从已经混合且没有冲突证据的旧备份推断原始归属。
 - **核对旧资料**　标记不符、原人设已缺失，或旧版出厂头像 `user-default.png` 的资料还没有标记时，管理器会把旧资料单独留在账号设置中。分享、复制和 ZIP 都会跳过这份资料。可在同名头像的人设详情里点「核对旧资料」，或选好一张已保存的人设，打开「管理与设置 → 核对旧资料」。看清旧头像文件名、注释、标签和立绘，确认后点「关联到此人设」。为避免覆盖，接收的人设需没有注释、标签和立绘。拿不准时可直接关闭，之后还能查看。关联只恢复立绘和取景信息，不会替换聊天头像。
 - 旧版普通头像的两边都没有标记时，原有资料仍按头像 ID 关联，随下一次正常保存设置启用标记。无法据此追溯首次保存前已发生的 ID 复用，也无法区分携带相同标记的改写备份。原版把姓名和描述分开合并，两份备份若用同一头像文件名代表不同人，可能留下前一人的姓名和后一人的描述。遇到这种情况，管理器在原版恢复入口检测到标记与姓名矛盾时，会保留旧扩展资料供手动核对。请避免混合恢复，分享前核对图文。原版恢复文件超过 6 MiB 时，管理器不另读一份大文件。缺少描述、等待找回的带标记资料会留在「核对旧资料」中。这不影响酒馆读取原版备份。
 - 单张导出和「添加到角色列表」默认带上已有的注释和标签，分享前可分别取消勾选。转成角色后，酒馆及其扩展会按角色卡规则处理这些字段。原版 JSON 恢复流程保持原样。
@@ -65,6 +67,8 @@ SillyTavern 的用户设定管理扩展。以酒馆原生 Persona 为数据源�
 ## 全身立绘和聊天头像
 
 - **自己选图**　点「换头像」，或在「管理与设置」里选「用图片新建」。选择 PNG、JPEG 或 WebP 后，点画面定位，拖动方框或四角微调。滑条可调选框大小，也可以用方向键和 + / −，按住 Shift 加速。点「使用头像」只会更新草稿，保存人设后才上传图片。取消取景会留住之前的头像和文字。
+- **独立立绘**　只在原版更换聊天头像，不会替换管理器保存的立绘或取景。带立绘的 ZIP 仍用立绘和取景还原小头像。管理器会直接读取本页最近换过的最多 8 个头像，规避旧缩略图。批量刷新或其他设备无通知的改图仍可能需要重新载入。
+- **上传中断**　原图已上传但回读与清理都失败时，请保留当前草稿。恢复连接后用同一份草稿重试。只有能核对为本次上传且没有关联记录的图片才会尝试回收。若提示可能有未绑定图片，先保留文件并核对归属。
 - **看图和重选**　卡片视图在左侧按比例展示整张图，点放大图标可以查看原始尺寸。右侧和聊天使用方框里的头像。点「重新取景」可从原图修改，保存时复用原件。如果在原版换过头像，可以直接应用原取景。当前头像与选区一致时无需保存，如果不同或暂时读不到，检查预览后再保存。列表视图用小头像。原生头像适配酒馆的 2∶3 缩略图，竖版主题上下的留边只使用选区内的像素。
 - **成品卡**　「导入角色卡」、拖放 PNG 及「从角色列表提取」都直接进入设定预览，不要求裁图。已有人设直接显示酒馆留存的头像文件，先前丢失的画面细节无法恢复。只有你主动换图，才会为这条人设另存立绘。
 - **图片方向和颜色**　带 EXIF 的 PNG 按浏览器显示方向处理。即使方向本来就正确，也可能重新编码。导入带 ICC 配置或非标准伽马值的卡片时，头像先转换到 sRGB，避免酒馆处理头像后颜色变暗。直接复用 PNG 原始像素的导出和备份会一并保留 ICC 配置。源文件不变。
@@ -92,11 +96,11 @@ SillyTavern 的用户设定管理扩展。以酒馆原生 Persona 为数据源�
 
 外部卡片和世界书都应当作不可信资料。预览只展示文字，插件不会执行卡里的脚本或把描述拼成命令。保存使用后，酒馆仍可能解析宏，模型也可能受正文指令影响。分享或启用前请检查完整内容，尤其是常驻条目及宏。备份恢复只应选择自己的可信备份。
 
-输入限制为单张图 32 MiB、2000 万像素、单边 12288 像素，单份角色编码数据 8 MiB，独立 JSON 6 MiB，单本书 5000 条。姓名最多 160 个 UTF-16 码元，称号 300 个，描述与创作者注释各 256000 个。每张卡最多 128 个标签，每个标签最多 100 个 Unicode 码点。正文和注释的显示字数也按码点计算。比如「𠮷野」显示为 2 字，存储占 3 个 UTF-16 码元。导入时过长的注释和不合规的标签会跳过并提示。性格字段过长时，预览会提示并保留可用的描述。若高优先级的 V3 数据损坏，会提示读取失败，以免误用过期的 V2 内容。
+输入限制为单张图 32 MiB、2000 万像素、单边 12288 像素，单格式 PNG 的角色编码数据与导出上限均为 8 MiB。酒馆同时写入 chara 和 ccv3 时，仅读取 ccv3，最多 12 MiB，给重复的兼容字段留出余量。独立 JSON 最多 6 MiB，单本书最多 5000 条。姓名最多 160 个 UTF-16 码元，称号 300 个，描述与创作者注释各 256000 个。每张卡最多 128 个标签，每个标签最多 100 个 Unicode 码点。正文和注释的显示字数也按码点计算。比如「𠮷野」显示为 2 字，存储占 3 个 UTF-16 码元。导入时过长的注释和不合规的标签会跳过并提示。性格字段过长时，预览会提示并保留可用的描述。若高优先级的 V3 数据损坏，会提示读取失败，以免误用过期的 V2 内容。
 
 酒馆分步保存书与人设。若目录刷新或正文核对失败，保留草稿再点保存即可。取消另一本书的预览后，仍会核对原书并保留写入时的视角。提交绑定前发现书被修改或删除会暂停，不会随草稿一起删除已写入的书。若需更换占位符对调方式，请在写入内嵌书前完成。
 
-管理器会保留酒馆 1.20.2 对条目计时和深度的处理。例如斜杠命令写入的文本 `"0"` 与数值 `0` 在黏性和冷却中可能有不同的触发节奏。非整数的注入深度可能导致原版不插入条目。需要调整时，请用原版编辑器核对这些值。
+管理器会保留酒馆 1.20.2 对条目计时和深度的处理。扫描深度、黏性、冷却和延迟都支持命令写入的科学计数法，例如 `"1e1"`。例如斜杠命令写入的文本 `"0"` 与数值 `0` 在黏性和冷却中可能有不同的触发节奏。非整数的注入深度可能导致原版不插入条目。需要调整时，请用原版编辑器核对这些值。
 
 导出与备份直接读取服务器上已保存的世界书。先等原版编辑器保存完成。勾选导出世界书会载入快照，如果确认期间酒馆通知内容已更新、绑定变化或读取失败，导出会暂停。重新勾选可刷新快照，取消勾选即可仅导出人设。同一份 ZIP 里重读同名世界书时会核对可迁移内容，发现变化便停止打包。
 
@@ -115,9 +119,15 @@ SillyTavern 的用户设定管理扩展。以酒馆原生 Persona 为数据源�
 
 若切换失败，界面保留原语言。检查文件大小写、逗号和引号。若酒馆在保存人设或收藏时提示「设置无法保存」，先复制未保存的文字，再刷新页面。多套独立酒馆即使端口不同，也可能共用同一主机名下的会话 Cookie。可用不同主机名或独立浏览器配置文件隔离会话。
 
-酒馆可能先提示人设已创建，再保存账号设置。保存或复制时，请等管理器完成后再关页。若 10 秒内收不到设置保存通知，请保留页面、检查连接，在同一张卡上再次保存。该通知针对整份账号设置，无法单独证明某个字段已写盘。
+**保存与重试**　酒馆可能先提示人设已创建，稍后才写入账号设置。保存、复制时请等管理器核实。本页会把一个不含人设内容的短标记放在账号存储的 `persona-manager.save`，收到对应通知后再从酒馆读回设置核对。正常保存读一次，若读取中遇到其他保存通知，最多复查一次。若另一次切换在前一次回执之前发生，也会核对。未核实时请留在本页，检查连接和酒馆的写入权限，在同一张卡上重试。
 
-在原版删除当前人设后，如果头像列表没有刷新成功，管理器会暂缓同步和绑定。请点「切换身份」重新选择仍存在的人设。多设备编辑时请先刷新旧页面再修改资料，避免旧设置覆盖新内容。
+如果上一笔请求晚到，管理器会先核对服务器和当前页。只有能对应到本页前一笔请求、确实发生回退时，才会借酒馆自己的保存流程补交一次当前设置。只收到迟来的回执不会触发补写。请避免多端同时编辑同一账号。酒馆按整份写入设置，其他页面仍可能在核验之后覆盖它。
+
+通常等待上限为 10 秒。其间其他账号设置连续变化时，最多多等 10 秒。未提交的草稿可以放弃。已经提交的内容可能随后写入，选择「仍然离开」无法撤销。留在同一页面再打开原卡仍可重试。若其他扩展改了同一字段，请先复制草稿，再核对最新资料。新头像或世界书已写入而设置未确认时，重试会复查这些资源。
+
+**恢复与复制**　原版恢复会先登记姓名，再补入正文等资料。超过 6 MiB 的原版备份仍由酒馆处理，插件不会再解析整份文件，无法确认的旧资料留待手动核对。如果恢复中断且文件选择一直被拦，请先另存草稿，确认没有恢复任务仍在进行后刷新页面，再选完整原件。请等恢复完成后再切换或编辑尚未补齐的卡。原版复制期间，副本上已编辑的注释、标签、独立立绘和收藏会保留。
+
+删除当前人设后，如果原版还在用旧资料，管理器会暂缓同步和绑定。即使新卡沿用了原头像文件名，也请点「切换身份」重新应用人设，再核对同步框里的姓名。多设备编辑时请先刷新旧页面再修改资料，避免旧设置覆盖新内容。
 
 ## 开发与资源使用
 
@@ -153,8 +163,15 @@ Extract the built `persona-manager` folder into your user's `data/default-user/e
 - Cards marked V2 or V3 require a valid data object. Conflicting names prevent fallback to older notes and tags. The host may rewrite names or tags during character import. For older cards, prefer the original PNG and review these fields before sharing. Check legacy `<BOT>` and `<USER>` references when swapping perspective. The host may change names containing reserved filename characters. A downloaded PNG keeps the original name.
 - Expand **Creator's notes** to read or edit plain text separately from the native title and the persona description. Notes and tags are kept in the account's extension settings by avatar ID. Neither field is appended to the persona prompt or affected by placeholder swapping.
 - Native restore can reuse any avatar filename. Personas with favorites, notes, tags or artwork get a matching random marker in the native descriptor and account settings. Renaming keeps the marker. Native JSON preserves it and PNG exports omit it. After a deletion while the extension is disabled, restoring your own backup with the same ID and marker can reconnect data still in this account. Deleting a persona with the extension enabled clears the link as usual. Native JSON alone cannot restore the extra data.
-- After deleting the active persona in the native panel, select another persona before syncing or locking if the avatar list failed to refresh.
-- Wait for the manager to finish saving or copying before closing the tab. SillyTavern may announce creation before it saves account settings. If no settings notification arrives within 10 seconds, keep the tab open, check the connection and save the same card again. A notification covers account settings as a whole.
+- If the host still has the previous persona's details after deletion, select the intended persona again before syncing or locking, even when it uses the same avatar filename. Check the name in the sync dialog.
+- Switching to another character or group with an identically named chat can prevent the host from offering a choice of linked personas. The manager gives one reminder when this happens. Click the smiley to check the active persona before sending a message.
+- Wait for the manager to verify the save or copy. It puts a short random marker in `persona-manager.save` in account storage, waits for the matching event and checks the server copy. A normal save needs one read. If another save completes during that read, the manager checks once more. It also checks overlapping persona switches. If an older request from this page is confirmed to have overwritten the latest one, the manager can resubmit current settings once through SillyTavern. A delayed response alone does not trigger another write. Avoid concurrent edits from other tabs or devices. SillyTavern saves account settings as a whole.
+- If the name, description, lorebook or placement changed elsewhere before activation, **Save and use** saves your independent edits and keeps the latest details open for review. Check them before switching.
+- If verification fails, keep the page open, check connectivity and server write permissions, and retry on the same persona. The usual wait is up to 10 seconds, with one extra 10-second interval if other account settings keep changing. A retry rechecks new avatars and imported books. You can discard an unsubmitted draft. **Leave anyway** cannot undo a submission that SillyTavern may still save later. You can reopen that persona on this page to retry. If another extension edited the same field, copy your draft before reviewing the changes.
+- Restore one native JSON file at a time. SillyTavern handles native backups larger than 6 MiB without a second full parse by the manager. Review unverified extras manually. If an interrupted restore blocks the file picker, make a separate copy of the draft and wait for any active restore to finish before reloading the page and retrying with the original file. If a restored name and description may come from different people, compare the avatar, name, description, title and lorebook with the original backup. Correct and save the details, then use **Review restored persona**. Until then, copy and export are blocked for this entry and ZIP skips it with a notice. Review leaves unlinked data separate. Old backups with no conflicting evidence can still be ambiguous.
+- A previous selection expires when you leave the chat. If the new persona was outside the old choices, the host may use your default. Check the active persona and chat lock when warned.
+- Changing the native chat avatar alone leaves the independent artwork and crop used by ZIP intact. In this tab, the manager bypasses thumbnails for up to eight recently replaced avatars. If an upload and its cleanup both fail, keep the draft and retry when connected. Only unreferenced files matching that upload can be reclaimed.
+- Let native restore finish filling in newly listed personas before switching to or editing them. When a native copy finishes, the copy keeps its own edits to notes, tags, artwork and favorites.
 - **Review unlinked data** appears when markers disagree, a persona is missing or the stock `user-default.png` has unmarked legacy data. The old data stays separate in account settings and is excluded from copies, sharing and ZIPs. Open the review from the affected persona, or select a saved persona and choose **Tools & settings → Review unlinked data**. Check the old avatar filename, notes, tags and artwork before choosing **Link to this persona**. To prevent overwrites, the destination must have no notes, tags or artwork. You can close the window and return later. Restoring artwork and framing leaves the chat avatar unchanged.
 - Other old records with no marker on either side keep their existing avatar ID links. Protection starts with the next regular settings save. The manager cannot detect earlier ID reuse or distinguish an edited backup carrying the same marker. Native JSON restore merges names and descriptions separately. If two backups use the same avatar ID for different people, the name may come from one backup and the description from the other. Confirm both fields before sharing or relinking. Conflicting extras stay in **Review unlinked data**. For native backups larger than 6 MiB, the manager skips a second read and leaves pending marked data for missing descriptions in review. Native restore still runs. If only the name is available, you can review the old data. Wait for the description record before adding a favorite or linking the data. For a name-only backup, edit and save the persona first. When the gallery refreshes, check the updated card and try again.
 - Choose **Add tags** or click the tag row. Pick existing labels or enter comma-separated names, press Enter or **Add**, then **Apply** and save the persona. Click × to remove a label. This clears a matching search term and keeps unrelated pending input. Legacy tag strings accept both English and Chinese commas and line breaks. Commas inside an array element stay in that tag. Local tags on the exact source character are optional suggestions under **From characters**. This never changes the host's character categories.
@@ -165,10 +182,10 @@ Extract the built `persona-manager` folder into your user's `data/default-user/e
 - Adding a character directly assigns a separate `· AI-` name to the embedded lorebook. PNG and ZIP downloads keep the original book name. Check for naming conflicts on manual import. If the host did not confirm character creation, check the character list before retrying.
 - SillyTavern handles the final settings write. The active marker follows persona changes while the current draft stays on its own card. A rename can succeed before other fields are saved. If a conflict appears, copy your draft before reopening the gallery. For a legacy name-only record, the extension supplies the native blank defaults on write.
 - If the book list or the content check fails after a write, keep the draft and save again. Cancelling a second preview preserves the check and perspective for the first book. A change detected before linking pauses the save. Backups also stop if reads of the same book disagree. Partial backups identify affected cards by backup position and the actual PNG filename when available.
-- Entry timers and depths retain SillyTavern 1.20.2 behavior. Text `"0"` can behave differently from numeric `0` for sticky and cooldown timers. A fractional insertion depth can prevent insertion. Use the native editor to adjust these values.
-- When sharing a regular avatar, an update to that persona on this page pauses delivery. Check the image and try again. Changes on other devices can be silent. Save feedback confirms the handoff to SillyTavern only. Refresh stale pages before editing shared data on another device.
+- Entry timers and depths retain SillyTavern 1.20.2 behavior. Scan depth, sticky, cooldown and delay accept scientific notation such as `"1e1"` from slash commands. Text `"0"` can behave differently from numeric `0` for sticky and cooldown timers. A fractional insertion depth can prevent insertion. Use the native editor to adjust these values.
+- When sharing a regular avatar, an update to that persona on this page pauses delivery. Check the image and try again. Changes on other devices can be silent. Verification checks the server at the time of the save. Refresh stale pages before editing shared data on another device.
 - Review all third-party content. Macros and instructions in text can affect future chats. Tokenization and vector retrieval may use your configured services. Only restore trusted backups.
-- Small PNG cards up to 64 KiB and 512 × 512 pixels can use an on-demand local parser. Larger images, portrait conversion and exports with lorebooks run in short-lived workers. PNGs of 8 MiB or more use streaming verification where supported.
+- Small PNG cards up to 64 KiB and 512 × 512 pixels can use an on-demand local parser. Larger images, portrait conversion and exports with lorebooks run in short-lived workers. PNGs of 8 MiB or more use streaming verification where supported. Single-format cards and exports allow 8 MiB of encoded data. When SillyTavern embeds both chara and ccv3, only ccv3 is decoded, with a 12 MiB limit to accommodate duplicated fields. The entire PNG must fit in 32 MiB.
 - Duplicate names get numbered labels within the gallery. Names, titles and descriptions are limited to 160, 300 and 256000 UTF-16 code units respectively. Creator's notes allow another 256000 units. Each persona can carry 128 tags of up to 100 Unicode code points each. Displayed character counts also use code points. A supplementary character counts once and takes two UTF-16 units. Oversized optional personality text is skipped with a warning. If a book carries conflicting activation flags, the entry stays disabled. Embedded exports include the book description and entry names.
 
 ## Language packs
