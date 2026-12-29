@@ -43,6 +43,8 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("tests/labels.test.mjs", pack.SOURCE)
         self.assertIn("dist/worker.js", pack.RUNTIME)
         self.assertIn("src/worker.ts", pack.SOURCE)
+        self.assertIn("src/saves.ts", pack.SOURCE)
+        self.assertIn("dist/saves.js", pack.RUNTIME)
         self.assertFalse(any(n.startswith("dist/") for n in pack.SOURCE))
         self.assertFalse(any(n.startswith(("src/", "tests/", "tools/", "package")) for n in pack.RUNTIME))
 
@@ -116,6 +118,23 @@ class ReleaseTest(unittest.TestCase):
         result = self.command(*check)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("dist/register.js", result.stderr)
+
+    def test_only_host_can_dynamically_load_the_two_native_modules(self):
+        (self.root / "dist").mkdir()
+        (self.root / "manifest.json").write_text('{"js":"dist/main.js"}')
+        main, host = self.root / "dist/main.js", self.root / "dist/host.js"
+        check = ("node", str(ROOT / "tools/check-modules.mjs"), str(self.root))
+        main.write_text("import './host.js';")
+        host.write_text("import('/script.js'); import('/scripts/personas.js');")
+        self.assertEqual(self.command(*check).returncode, 0)
+        for path in ("/script.js", "/scripts/personas.js"):
+            main.write_text(f"import './host.js'; import('{path}');")
+            self.assertNotEqual(self.command(*check).returncode, 0)
+        main.write_text("import './host.js';")
+        for bad in ("import '/script.js';", "import('/other.js');", "import(path);", "import('/Script.js');",
+                    "import '/scripts/personas.js';", "import('/scripts/Personas.js');", "import('/scripts/personas.js?x');"):
+            host.write_text(bad)
+            self.assertNotEqual(self.command(*check).returncode, 0, bad)
 
     def test_locale_url_exception_is_limited_to_the_translation_module(self):
         (self.root / "dist").mkdir()

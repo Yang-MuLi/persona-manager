@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 SLUG = "persona-manager"
-MODULES = "art backup connections crop directory dom host jobs labels library lore main management png profile tags views worker zip".split()
+MODULES = "art backup connections crop directory dom host jobs labels library lore main management png profile saves tags views worker zip".split()
 SCRIPT_NAMES = ["dist/" + name + ".js" for name in MODULES]
 INDEX = "locales/index.json"
 MAX_LOCALE_BYTES = 256 * 1024

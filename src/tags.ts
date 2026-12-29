@@ -35,10 +35,9 @@ export function catalog(items: Item[]) {
 }
 
 function withoutRemovedTag(value: string, key: string) {
-    // 单个搜索词可以是子串，导入的整个标签也可能自带逗号。多项输入只去掉同名项。
-    const term = tagKey(value);
-    if (term === key) return '';
-    if (!/[,，\r\n]/.test(value)) return key.includes(term) ? '' : value;
+    // 先跟候选项用相同的子串匹配。导入标签的一部分也可能横跨逗号。
+    if (key.includes(tagKey(value))) return '';
+    if (!/[,，\r\n]/.test(value)) return value;
     const parts = value.split(/([,，\r\n]+)/);
     let kept = '', removed = false;
     for (let i = 0; i < parts.length; i += 2) {

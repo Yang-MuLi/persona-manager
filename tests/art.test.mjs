@@ -117,6 +117,9 @@ test('native copy and delete events transfer references without keeping stale na
     const count = calls.length;
     linkArtwork('new.png', saved);
     assert.equal(calls.length, count);
+    // The native delete event is emitted after removal from both tables.
+    delete host.powerUserSettings.personas[id];
+    delete host.powerUserSettings.persona_descriptions[id];
     await listeners.get('removed')({ avatarId: id });
     assert.equal(artwork(id), undefined);
     assert.equal(artwork('new.png'), saved);
@@ -237,7 +240,7 @@ test('a small eye-colour edit and a single pixel on the final strip cannot pass 
         }
         removeAttribute() {}
     });
-    for ([width, height] of [[128, 192], [511, 767], [1024, 1024]]) {
+    for ([width, height] of [[128, 192], [511, 767], [1024, 1024], [1207, 1234]]) {
         before = new Uint8ClampedArray(width * height * 4).fill(255);
         after = before.slice();
         if (width === 128) {
@@ -446,10 +449,114 @@ test('an uncertain upload never deletes a different file, even at the expected p
     });
     const pending = draft();
     pending.source.image = new Blob([Buffer.alloc(300000, 9)]);
-    await assert.rejects(storeWithArtwork(pending, async () => id), { message: 'artSaveFail' });
+    await assert.rejects(storeWithArtwork(pending, async () => id), { message: 'artSaveFail', cause: 'artCleanupPending' });
     assert.deepEqual(reads, [calls[0].path]);
     assert.deepEqual(calls.map(c => c.op), ['upload']);
     assert.equal(artwork(id), undefined);
+});
+
+test('a rejected upload with confirmed 404 has no leftover warning, delete request or follow-up read', async t => {
+    const pending = draft(200, 300), reads = [];
+    const { calls } = setup(t, (op, path) => {
+        if (op.startsWith(base)) { reads.push(op); return new Response(null, { status: 404 }); }
+        return calls.length === 1 ? new Response(null, { status: 503 }) : Response.json({ path });
+    });
+    await assert.rejects(storeWithArtwork(pending, assert.fail), e => e.message === 'artSaveFail' && !e.cause);
+    await storeWithArtwork(pending, async () => id);
+    assert.deepEqual(reads, [calls[0].path]);
+    assert.deepEqual(calls.map(c => c.op), ['upload', 'upload', 'settings']);
+});
+
+for (const fault of ['read', 'delete']) for (const scaled of [false, true]) {
+    test('a lost upload reply plus failed ' + fault + ' gets one verified cleanup on retry, scaled: ' + scaled, async t => {
+        const files = new Map(), reads = [];
+        const pending = scaled ? draft() : draft(200, 300);
+        let broken = true;
+        const { calls } = setup(t, (op, path) => {
+            if (op.startsWith(base)) {
+                reads.push(op);
+                if (broken && fault === 'read') return new Response(null, { status: 503 });
+                return new Response(files.get(op));
+            }
+            if (op === 'upload') {
+                files.set(path, Buffer.from(calls.at(-1).body.image, 'base64'));
+                if (broken && scaled === path.endsWith('-cover.png')) throw new TypeError('receipt lost');
+            }
+            if (op === 'delete') {
+                if (broken && fault === 'delete') return new Response(null, { status: 503 });
+                files.delete(path);
+            }
+            return Response.json({ path });
+        });
+        linkArtwork(id, saved);
+        await assert.rejects(storeWithArtwork(pending, assert.fail), { message: 'artSaveFail', cause: 'artCleanupPending' });
+        assert.equal(artwork(id), saved);
+        const leftovers = [...files.keys()];
+        assert.equal(leftovers.length, scaled && fault === 'delete' ? 2 : 1);
+        broken = false;
+        reads.length = calls.length = 0;
+        await storeWithArtwork(pending, async () => id);
+        assert.deepEqual(reads, leftovers);
+        assert.deepEqual(calls.filter(c => c.op === 'delete').map(c => c.path), leftovers);
+        const ref = artwork(id);
+        assert.deepEqual([...files.keys()], scaled ? [artUrl(ref), artUrl(ref, true)] : [artUrl(ref)]);
+        reads.length = calls.length = 0;
+        await storeWithArtwork(pending, async () => id);
+        assert.deepEqual(reads, []);
+        assert.ok(!calls.some(c => c.op === 'delete'));
+    });
+}
+
+for (const changed of ['bytes', 'linked', 'unlinked', 'account', 'draft', 'still offline']) {
+    test('cleanup leaves uncertain or referenced files alone after a change to ' + changed, async t => {
+        let broken = true, first;
+        const pending = draft(200, 300), reads = [];
+        const { host, calls } = setup(t, (op, path) => {
+            if (op.startsWith(base)) {
+                reads.push(op);
+                if (changed === 'still offline') throw new TypeError('offline');
+                if (changed === 'unlinked') {
+                    const illustration = { ...saved, key: first.slice(base.length, base.length + 32) };
+                    host.extensionSettings.personaManager.unlinked = { other: [{ illustration }] };
+                }
+                return new Response(changed === 'bytes' ? 'altered!' : 'original');
+            }
+            if (op === 'delete' && broken) return new Response(null, { status: 503 });
+            return Response.json({ path });
+        });
+        await assert.rejects(storeWithArtwork(pending, async () => { throw new Error('avatarPending'); }),
+            { message: 'avatarPending', cause: 'artCleanupPending' });
+        first = calls[0].path;
+        assert.deepEqual(calls.map(c => c.op), ['upload', 'delete']);
+        if (changed === 'account') host.powerUserSettings = structuredClone(host.powerUserSettings);
+        if (changed === 'linked') {
+            host.extensionSettings.personaManager.illustrations = { other: { ...saved, key: first.slice(base.length, base.length + 32) } };
+        }
+        calls.length = 0;
+        broken = false;
+        await storeWithArtwork(changed === 'draft' ? draft(200, 300) : pending, async () => id);
+        assert.deepEqual(reads, ['linked', 'account', 'draft'].includes(changed) ? [] : [first]);
+        assert.deepEqual(calls.map(c => c.op), ['upload', 'settings']);
+        assert.notEqual(artUrl(artwork(id)), first);
+    });
+}
+
+test('a hung rollback shares one deadline and cannot issue deletes after it expires', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const started = Promise.withResolvers(), response = Promise.withResolvers();
+    const { calls } = setup(t, (op, path) => {
+        if (op.startsWith(base)) { started.resolve(path.signal); return response.promise; }
+        if (op === 'upload') throw new TypeError('lost');
+        return Response.json({ path });
+    });
+    const pending = storeWithArtwork(draft(), assert.fail);
+    const signal = await started.promise;
+    t.mock.timers.tick(5001);
+    await assert.rejects(pending, { message: 'artSaveFail', cause: 'artCleanupPending' });
+    assert.equal(signal.aborted, true);
+    response.resolve(new Response('original'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls.map(c => c.op), ['upload']);
 });
 
 test('a missing or failed native write unlinks no existing originals and releases only the new files', async t => {

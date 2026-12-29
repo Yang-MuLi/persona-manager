@@ -834,3 +834,30 @@ test('resize hints never return an unscaled original, even when ignored or unsup
         }
     }
 });
+
+test('dual-format host exports keep the mirrored description and large world book readable', async () => {
+    const description = '星'.repeat(250000), content = 'a'.repeat(5000000);
+    const book = { name:'Big', entries:[{ keys:['door'], content, enabled:true }] };
+    const data = { name:'Cloud', description, character_book:book };
+    const preferred = tag('ccv3', { ...v3, description, data });
+    assert.ok(preferred.length > 8 * 1024 * 1024);
+    assert.throws(() => card([preferred]), /tooMuchText/);
+    const bytes = png([tag('chara', { ...v2, description, data }), preferred]);
+    const verify = imported => {
+        assert.equal(imported.profile.body, description);
+        assert.equal(imported.book.entries[0].content, content);
+    };
+    verify(inspect(bytes).read());
+    verify(await (await inspectFile(new Blob([bytes]))).read());
+});
+
+test('the paired text limit is checked before a streamed block is loaded', async () => {
+    const encoded = Buffer.alloc(12 * 1024 * 1024 + 6, 65);
+    encoded.write('ccv3\0');
+    const file = new Blob([png([tag('chara', v2), chunk('tEXt', encoded)])]);
+    const parsed = await inspectFile({size:file.size, stream:()=>file.stream(), slice(start, end) {
+        assert.ok(end - start <= plain.length, 'only pixel data may be sliced');
+        return file.slice(start, end);
+    }});
+    await assert.rejects(parsed.read(), {message:'tooMuchText'});
+});

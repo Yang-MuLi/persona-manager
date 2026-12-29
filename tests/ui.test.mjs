@@ -43,6 +43,9 @@ class Control extends EventTarget {
     remove() { this.parent?.replaceChildren(...this.parent.children.filter(n => n !== this)); }
     contains(node) { return node === this || this.children.some(n => n.contains(node)); }
     closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector); }
+    setSelectionRange(start, end, direction) {
+        Object.assign(this, { selectionStart: start, selectionEnd: end, selectionDirection: direction });
+    }
     get childElementCount() { return this.children.length; }
     matches(selector) {
         if (selector === 'dialog[open]') return this.tag === 'dialog' && this.open;
@@ -702,6 +705,36 @@ test('a successful import dismisses only the previous failure of the same kind',
     assert.equal(ui.alert.textContent, 'new message');
 });
 
+test('replacing a draft clears its own validation error and a later same-name selection clears the save notice', async t => {
+    const { ui, ctx, words } = setup(t, [{ name: 'Rain' }, { name: 'Rain' }]);
+    ctx.getCurrentLocale = () => 'en';
+    words.choose = async choice => { words.current = choice; return true; };
+    ui.select();
+    ui.form.user.body = 'unfinished';
+    ui.change();
+    ui.save(false);
+    await tick();
+    assert.equal(ui.alert.textContent, 'noName');
+    ui.read = async () => ({ card: { profile: { ...emptyProfile(), name: 'Birch' }, personality: '' }, png: new Blob() });
+    ui.openCard(new File([], 'valid.png'));
+    ui.modal.button('cancel').click();
+    assert.equal(ui.form.user.body, 'unfinished');
+    assert.equal(ui.alert.hidden, false);
+    ui.openCard(new File([], 'valid.png'));
+    ui.modal.button('discardYes').click();
+    await tick();
+    assert.equal(ui.form.user.name, 'Birch');
+    assert.ok(ui.alert.hidden && !ui.alert.matches('.pmx-bad'));
+    await ui.chooseLanguage('zh-cn');
+    assert.equal(ui.alert.textContent, '');
+    ui.select(ui.items[0]);
+    ui.modal.button('discardYes').click();
+    ui.note('saved · Rain');
+    ui.select(ui.items[1]);
+    assert.equal(ui.form.id, '1.png');
+    assert.ok(ui.alert.hidden && !ui.alert.textContent);
+});
+
 test('removing tags preserves typed text and rechecks capacity before applying a batch', t => {
     const tags = Array.from({ length: 128 }, (_, i) => 't' + i);
     const { ui } = setup(t, [{ tags }]);
@@ -762,6 +795,9 @@ test('removing a selected tag excludes all equivalent pending entries without dr
         ['雨伞', '雨,雪', '雨,雪', ['雨', '雪']],
         ['Café', '茶，cafe\u0301，花, CAFÉ，雨', '茶，花，雨', ['茶', '花', '雨']],
         ['A,B', 'a,b', '', []],
+        ['夜空，山海', '空，山', '', []],
+        ['Morning,Star', 'ing,st', '', []],
+        ['夜空，山海', '雨，雪', '雨，雪', ['雨', '雪']],
     ]) {
         ui.form.user.tags = [name];
         editTags(ui, false, () => {});
@@ -1737,7 +1773,29 @@ function settingsHost(t) {
     let current = '0.png';
     ctx.eventSource = events;
     ctx.eventTypes = { SETTINGS_UPDATED: 'saved' };
+    // The real host snapshots account storage per request. A stale request may finish at any time.
+    const url = 'data:text/javascript,export const settings={get accountStorage(){return window.savedAccount}}';
+    const hook = registerHooks({ resolve(path, context, next) {
+        if (path === '/script.js') return { url, shortCircuit: true };
+        return next(path, context);
+    } });
+    t.after(() => hook.deregister());
+    const account = {};
     ctx.saveSettingsDebounced = t.mock.fn();
+    ctx.accountStorage = {
+        getItem: key => account[key] ?? null,
+        setItem(key, value) { account[key] = value; ctx.saveSettingsDebounced(); },
+        getState: () => ({ ...account }),
+    };
+    ctx.getRequestHeaders = () => ({});
+    replaceGlobal(t, 'fetch', async url => {
+        if (url !== '/api/settings/get') throw new Error('unexpected request: ' + url);
+        return Response.json({settings:JSON.stringify({accountStorage:window.savedAccount})});
+    });
+    const ack = (snapshot = ctx.accountStorage.getState()) => {
+        window.savedAccount = snapshot;
+        events.emit('saved');
+    };
     ctx.SlashCommandParser = { commands: {
         'persona-get': { callback: a => a.persona ?? current },
         'persona-set': { callback: (_, id) => { current = id; } },
@@ -1765,12 +1823,214 @@ function settingsHost(t) {
         ui.change();
     };
     const guarded = () => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
-    return { ctx, ui, settings, events, written, create, guarded };
+    return { ctx, ui, settings, events, written, create, guarded, ack };
+}
+
+function uploadHost(t) {
+    const host = settingsHost(t);
+    const { ctx, ui, settings, create } = host;
+    create();
+    ctx.eventTypes.PERSONA_UPDATED = 'edited';
+    const avatar = { pixel: 9, reads: 0, uploads: 0 };
+    const photo = new Blob(['avatar'], { type: 'image/png' });
+    Object.assign(ui.form, { photo, preview: URL.createObjectURL(photo) });
+    const command = ctx.SlashCommandParser.commands['persona-create'], write = command.callback;
+    command.callback = args => {
+        const id = write(args);
+        settings.persona_descriptions[id].lorebook = args.lorebook;
+        if (args.avatar) avatar.uploads++;
+        return id;
+    };
+    replaceGlobal(t, 'FileReader', class {
+        readAsDataURL() { this.result = 'data:image/png;base64,YXZhdGFy'; this.onload(); }
+    });
+    replaceGlobal(t, 'Image', class {
+        async decode() {
+            this.naturalWidth = this.naturalHeight = 1;
+            if (this.src.startsWith('blob:')) this.pixel = 9;
+            else {
+                avatar.reads++;
+                if (avatar.pixel === null) throw Error('404');
+                this.pixel = avatar.pixel;
+            }
+        }
+        removeAttribute() {}
+    });
+    replaceGlobal(t, 'OffscreenCanvas', class {
+        data = new Uint8ClampedArray(8);
+        getContext() { return this; }
+        drawImage(image, x, y, w, h, dx, dy) { this.data[dy * 4] = image.pixel; }
+        getImageData() { return this; }
+    });
+    t.after(() => { ui.abort.abort(); ui.releasePhoto(); });
+    return { ...host, avatar };
+}
+
+for (const issue of ['book removed', 'book replaced', 'avatar removed', 'avatar replaced', 'avatar during book read']) {
+    test('a failed settings save rechecks the uploaded resources without recreating them: ' + issue, async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { ui, ctx, avatar, guarded, ack, written, events } = uploadHost(t);
+        const book = { name: 'Atlas', entries: [{ id: 7, content: 'original' }] };
+        Object.assign(ui.form, { book, embed: true });
+        const disk = new Map(), calls = [];
+        let changeDuringRead = false;
+        ctx.getRequestHeaders = () => ({});
+        ctx.getWorldInfoNames = () => [...disk.keys()];
+        ctx.updateWorldInfoList = t.mock.fn(async () => {});
+        ctx.convertCharacterBook = incoming => ({ entries: { 7: incoming.entries[0] } });
+        replaceGlobal(t, 'fetch', async (url, options) => {
+            calls.push(url);
+            const { name, data } = JSON.parse(options.body);
+            if (url === '/api/settings/get') return Response.json({
+                world_names: [...disk.keys()], settings: JSON.stringify({ accountStorage: window.savedAccount }),
+            });
+            if (url === '/api/worldinfo/get') {
+                if (changeDuringRead) {
+                    changeDuringRead = false;
+                    avatar.pixel = 64;
+                    events.emit('edited', ui.form.id);
+                }
+                return Response.json(disk.get(name) ?? { entries: {} });
+            }
+            assert.equal(url, '/api/worldinfo/edit');
+            disk.set(name, data);
+            return Response.json({ ok: true });
+        });
+        ui.save(false);
+        await tick();
+        assert.equal(ui.alert.textContent, 'savingSettings');
+        t.mock.timers.tick(10001);
+        await tick();
+        const id = ui.form.id, name = ui.form.world, original = structuredClone(disk.get(name));
+        assert.equal(ui.form.settingsPending.book.name, name);
+        assert.equal(ui.form.photo, null);
+        assert.equal(ui.form.preview, '');
+        assert.ok(ui.dirty && guarded());
+        assert.equal(avatar.reads, 1);
+        // The proof follows this row across drafts without keeping an object URL alive.
+        ui.select(ui.items[0]);
+        ui.modal.button('leaveAnyway').click();
+        ui.select(ui.items.find(item => item.id === id));
+        assert.equal(ui.form.pendingWorld.name, name);
+        if (issue === 'book removed') disk.delete(name);
+        if (issue === 'book replaced') disk.get(name).entries[7].content = 'external';
+        if (issue === 'avatar removed') avatar.pixel = null;
+        if (issue === 'avatar replaced') avatar.pixel = 64;
+        const requests = ctx.saveSettingsDebounced.mock.callCount();
+        changeDuringRead = issue === 'avatar during book read';
+        if (!changeDuringRead) ui.form.user.body = 'my next draft';
+        const submitted = ui.form.user.body;
+        ui.save(true);
+        await tick();
+        assert.equal(ui.alert.textContent, issue.startsWith('book') ? 'bookConflict' : 'avatarReview');
+        assert.equal(ui.form.user.body, submitted);
+        assert.equal(ui.form.id, id);
+        assert.ok(ui.modal.open && ui.dirty && guarded() && ui.form.settingsPending);
+        assert.equal(events.listenerCount('saved'), 0);
+        assert.equal(ctx.saveSettingsDebounced.mock.callCount(), requests);
+        assert.deepEqual(written, ['create']);
+        if (issue === 'book replaced') assert.equal(disk.get(name).entries[7].content, 'external');
+        if (issue === 'avatar replaced' || issue === 'avatar during book read') assert.equal(avatar.pixel, 64);
+        disk.set(name, original);
+        avatar.pixel = 9;
+        ui.form.user.body = 'my next draft';
+        const before = calls.length, reads = avatar.reads;
+        ui.save(false);
+        await tick();
+        assert.deepEqual(calls.slice(before), ['/api/worldinfo/get']);
+        assert.equal(avatar.reads, reads + 1);
+        ack();
+        await tick();
+        assert.deepEqual(written, ['create', 'update']);
+        assert.equal(calls.filter(url => url === '/api/worldinfo/edit').length, 1);
+        assert.equal(ctx.updateWorldInfoList.mock.callCount(), 1);
+        assert.equal(avatar.uploads, 1);
+        assert.equal(ui.form.id, id);
+        assert.equal(ui.form.world, name);
+        assert.equal(ui.form.user.body, 'my next draft');
+        assert.ok(!ui.dirty && !guarded() && !ui.form.settingsPending);
+        assert.equal(events.listenerCount('edited'), 0);
+    });
+}
+
+test('a second timeout keeps the avatar proof until explicit replacement or successful verification', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { ui, avatar, ack, written, guarded, events } = uploadHost(t);
+    for (let n = 0; n < 2; n++) {
+        ui.save(false);
+        await tick();
+        t.mock.timers.tick(10001);
+        await tick();
+        assert.ok(ui.dirty && guarded() && ui.form.settingsPending?.avatar);
+        assert.equal(events.listenerCount('edited'), 0);
+    }
+    avatar.pixel = 13;
+    ui.save(false);
+    await tick();
+    assert.equal(ui.alert.textContent, 'avatarReview');
+    assert.ok(ui.dirty && guarded());
+    assert.deepEqual(written, ['create']);
+    avatar.pixel = 9;
+    ui.save(false);
+    await tick();
+    ack();
+    await tick();
+    assert.ok(!ui.dirty && !guarded());
+    assert.equal(ui.form.settingsPending, undefined);
+    assert.deepEqual(written, ['create']);
+    assert.equal(avatar.uploads, 1);
+});
+
+test('an unreadable preview after settings confirmation cannot turn the same save into another creation', async t => {
+    const { ui, events, ack, written } = uploadHost(t);
+    ui.save(true);
+    await tick();
+    events.emit('edited', 'new.png');
+    t.mock.method(URL, 'createObjectURL', () => { throw Error('preview allocation failed'); });
+    ack();
+    await tick();
+    assert.equal(ui.alert.textContent, 'avatarReview');
+    assert.equal(ui.form.id, 'new.png');
+    assert.ok(!ui.dirty && ui.modal.open);
+    assert.deepEqual(written, ['create']);
+    assert.equal(events.listenerCount('edited'), 0);
+});
+
+for (const change of ['none', 'another id', 'same pixels', 'changed pixels', 'abort']) {
+    test('a same-page edit while settings are pending rechecks only the affected avatar: ' + change, async t => {
+        const { ui, avatar, events, written, guarded, ack } = uploadHost(t);
+        const revoked = t.mock.method(URL, 'revokeObjectURL');
+        ui.modal.onclose = () => { ui.abort.abort(); ui.releasePhoto(); };
+        ui.save(true);
+        await tick();
+        assert.equal(avatar.reads, 1);
+        assert.ok(ui.loading && guarded());
+        if (change === 'changed pixels') avatar.pixel = 77;
+        if (change === 'another id') events.emit('edited', '0.png');
+        if (change === 'same pixels' || change === 'changed pixels') events.emit('edited', { avatarId: 'new.png' });
+        if (change === 'abort') ui.modal.close();
+        else ack();
+        await tick();
+        assert.equal(events.listenerCount('edited'), 0);
+        assert.equal(events.listenerCount('saved'), 0);
+        assert.ok(!ui.loading && !guarded());
+        assert.equal(ui.modal.open, change === 'changed pixels');
+        if (change === 'changed pixels') {
+            assert.equal(ui.alert.textContent, 'avatarReview');
+            assert.equal(avatar.pixel, 77);
+            assert.equal(ui.form.id, 'new.png');
+        }
+        assert.deepEqual(written, ['create']);
+        assert.equal(avatar.reads, { 'same pixels': 2, 'changed pixels': 3 }[change] ?? 1);
+        const urls = revoked.mock.calls.map(c => c.arguments[0]);
+        assert.equal(urls.length, change.endsWith('pixels') ? 2 : 1);
+        assert.equal(new Set(urls).size, urls.length);
+    });
 }
 
 test('save and use keeps the modal and unload protection until the host saves settings', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const { ui, events, create, written, guarded } = settingsHost(t);
+    const { ui, events, create, written, guarded, ack } = settingsHost(t);
     create();
     assert.equal(guarded(), false);
     ui.save(true);
@@ -1788,7 +2048,7 @@ test('save and use keeps the modal and unload protection until the host saves se
     assert.equal(ui.modal.open, true);
     assert.equal(guarded(), true);
     t.mock.timers.tick(1);
-    events.emit('saved');
+    ack();
     await tick();
     assert.equal(ui.modal.open, false);
     assert.equal(ui.loading, false);
@@ -1799,7 +2059,7 @@ test('save and use keeps the modal and unload protection until the host saves se
 for (const action of ['create', 'copy', 'update']) {
     test('a delayed settings reply keeps one retryable persona after ' + action, async t => {
         t.mock.timers.enable({ apis: ['setTimeout'] });
-        const { ctx, ui, events, settings, written, create, guarded } = settingsHost(t);
+        const { ctx, ui, events, settings, written, create, guarded, ack } = settingsHost(t);
         if (action === 'copy') ui.manage('0.png', 'copy');
         else {
             if (action === 'create') create();
@@ -1812,7 +2072,7 @@ for (const action of ['create', 'copy', 'update']) {
         assert.equal(events.listenerCount('saved'), 1);
         t.mock.timers.tick(10001);
         await tick();
-        assert.equal(guarded(), false);
+        assert.equal(guarded(), true);
         assert.equal(events.listenerCount('saved'), 0);
         assert.equal(ui.modal.open, true);
         assert.equal(ui.alert.textContent, 'settingsPending');
@@ -1829,7 +2089,7 @@ for (const action of ['create', 'copy', 'update']) {
         assert.equal(ctx.saveSettingsDebounced.mock.callCount(), requests + 1);
         assert.deepEqual(written, [action]);
         t.mock.timers.tick(1000);
-        events.emit('saved');
+        ack();
         await tick();
         assert.equal(ui.loading, false);
         assert.equal(ui.dirty, false);
@@ -1842,12 +2102,14 @@ for (const action of ['create', 'copy', 'update']) {
 for (const photoBack of [false, true]) {
     test('retry an interrupted copy without a readable source, avatar restored: ' + photoBack, async t => {
         t.mock.timers.enable({ apis: ['setTimeout'] });
-        const { ui, ctx, events, written, guarded } = settingsHost(t);
+        const { ui, ctx, events, written, guarded, ack } = settingsHost(t);
         const copy = ctx.SlashCommandParser.commands['persona-duplicate'];
         const register = copy.callback;
         copy.callback = async a => { register(a); throw new Error('offline'); };
         const checked = [];
+        const disk = globalThis.fetch;
         replaceGlobal(t, 'fetch', async (url, options) => {
+            if (url === '/api/settings/get') return disk(url, options);
             if (options.method !== 'HEAD') throw new Error('offline');
             checked.push(url);
             return new Response(null, { status: photoBack ? 200 : 404 });
@@ -1861,12 +2123,12 @@ for (const photoBack of [false, true]) {
             assert.equal(ui.alert.textContent, 'settingsPending');
             assert.equal(ui.form.id, 'copy.png');
             assert.equal(ui.dirty, true);
-            assert.equal(guarded(), false);
+            assert.equal(guarded(), true);
             ui.save(n === 1);
             await tick();
         }
         t.mock.timers.tick(1000);
-        events.emit('saved');
+        ack();
         await tick();
         assert.deepEqual(written, ['copy']);
         assert.equal(checked.length, photoBack ? 1 : 2);
@@ -1929,3 +2191,750 @@ test('invalid drafts do not leave behind settings listeners or unload prompts', 
     assert.deepEqual(written, []);
 });
 
+
+test('a late previous success after debounce cannot confirm a failed write or its retry', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { ui, ctx, written, guarded, ack, events } = settingsHost(t);
+    ui.form.user.body = 'keep me';
+    ui.change();
+    ui.save(true);
+    await tick();
+    const first = ctx.accountStorage.getState();
+    assert.equal(Object.keys(first).length, 1);
+    assert.ok(!JSON.stringify(first).includes('keep me'));
+    t.mock.timers.tick(5200);
+    ack({});
+    await tick();
+    assert.ok(ui.loading && ui.modal.open && guarded());
+    t.mock.timers.tick(4801);
+    await tick();
+    assert.equal(ui.form.settingsPending?.kind, 'settings');
+    assert.ok(ui.dirty && ui.modal.open && guarded());
+    ui.save(true);
+    await tick();
+    assert.notDeepEqual(ctx.accountStorage.getState(), first);
+    assert.equal(Object.keys(ctx.accountStorage.getState()).length, 1);
+    t.mock.timers.tick(2000);
+    ack(first);
+    await tick();
+    assert.ok(ui.loading && ui.modal.open && guarded());
+    ack();
+    await tick();
+    assert.deepEqual(written, ['update']);
+    assert.ok(!ui.modal.open && !guarded());
+    assert.equal(events.listenerCount('saved'), 0);
+});
+
+test('leaving a timed out save is explicit, retry follows the same record and never a reused ID', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { ui, settings, guarded, ack } = settingsHost(t);
+    settings.personas['b.png'] = 'B';
+    settings.persona_descriptions['b.png'] = { description: 'other' };
+    ui.form.user.body = 'submitted';
+    ui.change();
+    ui.save(false);
+    await tick();
+    t.mock.timers.tick(10001);
+    await tick();
+    const dialog = () => ui.modal.querySelector('dialog[open]');
+    ui.close();
+    assert.equal(dialog().attrs['aria-label'], 'leavePending');
+    assert.equal(dialog().button('discardYes'), undefined);
+    dialog().button('cancel').click();
+    assert.equal(ui.form.user.body, 'submitted');
+    assert.ok(ui.dirty && guarded());
+    ui.select(ui.items[1]);
+    dialog().button('leaveAnyway').click();
+    assert.equal(ui.form.id, 'b.png');
+    assert.ok(!ui.dirty && !guarded() && ui.alert.hidden);
+    ui.select(ui.items[0]);
+    assert.equal(ui.form.settingsPending?.kind, 'settings');
+    assert.ok(ui.dirty && guarded());
+    ui.select(ui.items[1]);
+    dialog().button('leaveAnyway').click();
+    const original = settings.persona_descriptions['0.png'];
+    settings.persona_descriptions['0.png'] = { description: 'other person' };
+    ui.select(list()[0]);
+    assert.equal(ui.form.settingsPending, undefined);
+    assert.ok(!ui.dirty && !guarded());
+    ui.select(list()[1]);
+    settings.persona_descriptions['0.png'] = original;
+    ui.select(list()[0]);
+    ui.save(false);
+    await tick();
+    ack();
+    await tick();
+    assert.ok(!ui.dirty && !guarded());
+    ui.select(ui.items[1]);
+    ui.select(ui.items[0]);
+    assert.equal(ui.form.settingsPending, undefined);
+    ui.form.user.body = 'never submitted';
+    ui.change();
+    ui.select(ui.items[1]);
+    dialog().button('discardYes').click();
+    assert.equal(original.description, 'submitted');
+});
+
+for (const field of ['description', 'notes', 'tags', 'title']) {
+    test('changes while waiting for settings are checked only on edited fields: ' + field, async t => {
+        const { ui, ctx, settings, ack } = settingsHost(t);
+        ui.form.user.body = 'my body';
+        ui.form.user.notes = 'my notes';
+        ui.form.user.tags = ['my tag'];
+        ui.change();
+        ui.save(false);
+        await tick();
+        const native = settings.persona_descriptions['0.png'];
+        const extras = ctx.extensionSettings.personaManager.cardInfo['0.png'];
+        const entry = field === 'description' || field === 'title' ? native : extras;
+        entry[field] = field === 'tags' ? ['another'] : 'another';
+        ack();
+        await tick();
+        assert.equal(ui.form.user.body, 'my body');
+        assert.equal(ui.form.user.notes, 'my notes');
+        assert.deepEqual(ui.form.user.tags, ['my tag']);
+        assert.equal(ui.dirty, field !== 'title');
+        if (field === 'title') assert.equal(ui.form.user.title, 'another');
+        else {
+            assert.equal(ui.alert.textContent, 'conflict');
+            assert.ok(ui.modal.open);
+            ui.save(false);
+            await tick();
+            assert.equal(ui.alert.textContent, 'conflict');
+        }
+        assert.deepEqual(entry[field], field === 'tags' ? ['another'] : 'another');
+    });
+}
+
+for (const success of [false, true]) {
+    test('a failed switch still waits for the submitted data, acknowledged: ' + success, async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { ui, ctx, create, events, ack, guarded } = settingsHost(t);
+        ctx.SlashCommandParser.commands['persona-set'].callback = () => { throw new Error('staleAction'); };
+        create();
+        ui.save(true);
+        await tick();
+        assert.equal(events.listenerCount('saved'), 1);
+        assert.ok(ui.loading && ui.modal.open && guarded());
+        if (success) ack();
+        else t.mock.timers.tick(10001);
+        await tick();
+        assert.equal(ui.alert.textContent, success ? 'staleAction' : 'settingsPending');
+        assert.equal(ui.form.id, 'new.png');
+        assert.equal(ui.dirty, !success);
+        assert.equal(guarded(), !success);
+        assert.equal(events.listenerCount('saved'), 0);
+        ui.abort.abort();
+        assert.ok(!guarded());
+    });
+}
+
+test('the editor checks the displayed record when the gallery has already refreshed', async t => {
+    const { ui, ctx, settings } = setup(t, [{}, { name: 'displayed' }]);
+    let switches = 0;
+    ctx.SlashCommandParser = { commands: {
+        'persona-get': { callback: a => a.persona ?? '0.png' },
+        'persona-set': { callback: () => { switches++; } },
+    } };
+    ui.select(ui.items[1]);
+    ui.form.user.body = 'editing';
+    ui.change();
+    settings.personas['1.png'] = 'renamed';
+    ui.refreshSaved();
+    ui.form.user.body = '';
+    ui.change();
+    assert.equal(ui.dirty, false);
+    assert.equal(ui.form.user.name, 'displayed');
+    ui.panel.querySelector('[data-use]').click();
+    await tick();
+    assert.equal(switches, 0);
+    assert.equal(ui.alert.textContent, 'stalePersona');
+    assert.equal(ui.form.user.name, 'renamed');
+});
+
+test('body Enter shortcuts stay inside the open manager when the focused control disappears', async t => {
+    const { words, ctx } = setup(t);
+    ctx.SlashCommandParser = { commands: { 'persona-get': { callback: () => '0.png' } } };
+    const ui = new Library(words, () => {}, () => {});
+    await ui.open();
+    const [handle] = getEventListeners(window, 'keydown');
+    const key = (target, value, mods) => {
+        let stopped = false;
+        handle({ target, key: value, ...mods, stopPropagation() { stopped = true; } });
+        return stopped;
+    };
+    for (const mods of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+        assert.ok(key(document.body, 'Enter', mods));
+        assert.ok(!key(ui.modal, 'Enter', mods));
+    }
+    assert.ok(!key(document.body, 'x', {}));
+    ui.modal.close();
+    assert.ok(!key(document.body, 'Enter', { ctrlKey: true }));
+    assert.equal(getEventListeners(window, 'keydown').length, 0);
+});
+
+for (const field of ['description', 'notes', 'title']) {
+    test('retry includes fields still awaiting confirmation: ' + field, async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { ui, ctx, settings, guarded, ack } = settingsHost(t);
+        ui.form.user.body = 'submitted';
+        ui.form.user.notes = 'submitted notes';
+        ui.change();
+        ui.save(false);
+        await tick();
+        t.mock.timers.tick(10001);
+        await tick();
+        ui.save(true);
+        await tick();
+        const row = field === 'notes' ? ctx.extensionSettings.personaManager.cardInfo['0.png'] : settings.persona_descriptions['0.png'];
+        row[field] = 'another writer';
+        ack();
+        await tick();
+        assert.equal(ui.modal.open, field !== 'title');
+        assert.equal(guarded(), field !== 'title');
+        assert.equal(row[field], 'another writer');
+        if (field !== 'title') {
+            assert.equal(ui.alert.textContent, 'conflict');
+            assert.equal(ui.form.user.body, 'submitted');
+            assert.equal(ui.form.user.notes, 'submitted notes');
+            assert.ok(ui.dirty);
+        }
+        ui.abort.abort();
+    });
+}
+
+test('the last active-persona lookup cannot consume a concurrent change as the saved draft', async t => {
+    const { ui, ctx, settings, ack } = settingsHost(t);
+    ui.form.user.body = 'local';
+    ui.change();
+    ui.save(false);
+    await tick();
+    const lookup = Promise.withResolvers();
+    ctx.SlashCommandParser.commands['persona-get'].callback = () => lookup.promise;
+    ack();
+    await tick();
+    assert.ok(ui.loading);
+    settings.persona_descriptions['0.png'].description = 'later';
+    lookup.resolve('0.png');
+    await tick();
+    assert.equal(ui.alert.textContent, 'conflict');
+    assert.equal(ui.form.user.body, 'local');
+    assert.ok(ui.dirty);
+    assert.equal(settings.persona_descriptions['0.png'].description, 'later');
+});
+
+test('language redraw preserves independent selections and scroll positions of body and creator notes', async t => {
+    const { ui, words, ctx } = setup(t);
+    ctx.getCurrentLocale = () => 'en';
+    words.choose = async value => { words.current = value; return true; };
+    ui.form.notesOpen = true;
+    Object.assign(ui.form.user, { body: 'body draft', notes: 'note draft' });
+    ui.change();
+    ui.draw();
+    const states = [['pmx-description', 1, 5, 'forward', 87], ['pmx-notes-text', 2, 8, 'backward', 51]];
+    for (const [id, start, end, direction, top] of states) {
+        const field = ui.panel.querySelector('#' + id);
+        field.setSelectionRange(start, end, direction);
+        field.scrollTop = top;
+    }
+    await ui.chooseLanguage('zh-cn');
+    assert.ok(ui.dirty);
+    assert.equal(ui.language, 'zh-cn');
+    for (const state of states) {
+        const field = ui.panel.querySelector('#' + state[0]);
+        assert.deepEqual([field.id, field.selectionStart, field.selectionEnd, field.selectionDirection, field.scrollTop], state);
+    }
+});
+
+test('a late native copy refreshes the displayed tags without disturbing a later draft', async t => {
+    const { ctx, settings, words } = setup(t, [{ name: 'A' }, { name: 'A' }]);
+    const events = ctx.eventSource = new EventEmitter();
+    ctx.eventTypes = { PERSONA_CREATED: 'added' };
+    ctx.SlashCommandParser = { commands: { 'persona-get': { callback: () => '0.png' } } };
+    ctx.saveSettingsDebounced = () => {};
+    const ui = new Library(words, () => {}, () => {});
+    await ui.open();
+    ui.select(ui.items[1]);
+    ui.form.notesOpen = true;
+    ui.draw();
+    ui.modal.focus();
+    const id = '1.png';
+    const info = ctx.extensionSettings.personaManager.cardInfo = { [id]: { notes: 'new', tags: ['inherited'] } };
+    const announce = () => events.emit('added', { avatarId: id, duplicatedFromAvatarId: '0.png' });
+    announce();
+    assert.deepEqual(ui.form.user.tags, ['inherited']);
+    assert.equal(ui.form.user.notes, 'new');
+    assert.equal(ui.form.notesOpen, true);
+    assert.equal(ui.panel.querySelector('#pmx-notes-text').value, 'new');
+    const editor = ui.panel.querySelector('#pmx-description');
+    ui.form.user.body = 'still typing';
+    ui.change();
+    info[id].tags = ['later'];
+    announce();
+    assert.equal(ui.form.user.body, 'still typing');
+    assert.equal(ui.panel.querySelector('#pmx-description'), editor);
+    ui.form.user.body = '';
+    ui.change();
+    settings.persona_descriptions[id] = { description: 'replacement' };
+    announce();
+    assert.equal(ui.panel.querySelector('#pmx-description'), editor);
+    ui.modal.close();
+    assert.equal(events.listenerCount('added'), 0);
+});
+
+for (const use of [false, true]) {
+    test('a transient same-field write cannot confirm a different request, use=' + use, async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { ui, ctx, events, settings, guarded, ack, written } = settingsHost(t);
+        Object.assign(ctx.eventTypes, { PERSONA_UPDATED: 'edited', PERSONA_RENAMED: 'renamed' });
+        ui.form.user.body = 'private draft';
+        ui.change();
+        ui.save(use);
+        await tick();
+        const first = ctx.accountStorage.getState();
+        const detail = settings.persona_descriptions['0.png'];
+        events.emit('edited', 'other.png');
+        assert.deepEqual(ctx.accountStorage.getState(), first);
+        detail.title = 'independent';
+        events.emit('edited', '0.png');
+        detail.description = 'old';
+        events.emit('edited', '0.png');
+        const old = ctx.accountStorage.getState();
+        t.mock.timers.tick(1250);
+        detail.description = 'private draft';
+        events.emit('edited', '0.png');
+        const latest = ctx.accountStorage.getState();
+        assert.notDeepEqual(latest, old);
+        assert.equal(Object.keys(latest).length, 1);
+        assert.ok(!JSON.stringify(latest).includes('private draft'));
+        ack(old);
+        await tick();
+        assert.ok(ui.modal.open && ui.loading && guarded());
+        t.mock.timers.tick(10001);
+        await tick();
+        assert.ok(ui.dirty && ui.modal.open && guarded());
+        assert.equal(ui.form.user.body, 'private draft');
+        assert.equal(ui.form.user.title, 'independent');
+        assert.equal(ui.alert.textContent, 'settingsPending');
+        for (const key of ['saved', 'renamed', 'edited']) assert.equal(events.listenerCount(key), 0);
+        ui.save(use);
+        await tick();
+        ack(latest);
+        await tick();
+        assert.ok(ui.loading && guarded());
+        ack();
+        await tick();
+        assert.ok(!ui.loading && !ui.dirty && !guarded());
+        assert.equal(ui.modal.open, !use);
+        assert.deepEqual(written, ['update']);
+        for (const key of ['saved', 'renamed', 'edited']) assert.equal(events.listenerCount(key), 0);
+    });
+}
+
+test('a rename alone can invalidate the pending receipt before the updated event', async t => {
+    const { ui, ctx, events, settings, guarded, ack } = settingsHost(t);
+    Object.assign(ctx.eventTypes, { PERSONA_UPDATED: 'edited', PERSONA_RENAMED: 'renamed' });
+    ctx.SlashCommandParser.commands['persona-update'].callback = a => {
+        settings.personas[a.persona] = a.name;
+        return a.persona;
+    };
+    ui.form.user.name = 'Rain';
+    ui.change();
+    ui.save(false);
+    await tick();
+    const rename = name => {
+        settings.personas['0.png'] = name;
+        events.emit('renamed', { avatarId: '0.png', newName: name });
+    };
+    rename('Wind');
+    const old = ctx.accountStorage.getState();
+    rename('Rain');
+    ack(old);
+    await tick();
+    assert.ok(ui.modal.open && ui.loading && guarded());
+    ack();
+    await tick();
+    assert.equal(ui.form.user.name, 'Rain');
+    assert.ok(!ui.loading && !ui.dirty && !guarded());
+    assert.equal(events.listenerCount('renamed'), 0);
+});
+
+for (const field of ['name', 'description', 'lorebook', 'position', 'depth', 'role', 'title']) {
+    test('save and use merges notes but reviews changed prompt data before switching: ' + field, async t => {
+        const { ui, ctx, settings, ack, guarded } = settingsHost(t);
+        const id = '1.png';
+        settings.personas[id] = 'Cloud';
+        const d = settings.persona_descriptions[id] = { description: 'day', position: 0, role: 0, depth: 2 };
+        ui.form = draft(list().find(row => row.id === id));
+        ui.form.user.notes = 'my notes';
+        ui.change();
+        const set = t.mock.method(ctx.SlashCommandParser.commands['persona-set'], 'callback');
+        if (field === 'name') settings.personas[id] = 'River';
+        else d[field] = {description:'evening', lorebook:'Garden', position:4, depth:8, role:1, title:'independent'}[field];
+        ui.save(true);
+        await tick();
+        const review = field !== 'title';
+        assert.equal(set.mock.callCount(), review ? 0 : 1);
+        assert.equal(ctx.extensionSettings.personaManager.cardInfo[id].notes, 'my notes');
+        assert.ok(ui.loading && guarded());
+        ack();
+        await tick();
+        assert.ok(!ui.loading && !ui.dirty && !guarded());
+        assert.equal(ui.modal.open, review);
+        if (!review) return;
+        assert.equal(ui.alert.textContent, 'reviewChanges');
+        assert.equal(ui.active, '0.png');
+        assert.deepEqual(ui.form.user, list().find(row => row.id === id).user);
+        assert.equal(ui.form.world, d.lorebook ?? '');
+        ui.switchTo(ui.form.base);
+        await tick();
+        assert.equal(set.mock.callCount(), 1);
+        assert.equal(ui.modal.open, false);
+    });
+}
+
+test('clean activation rechecks the displayed profile after the last target lookup', async t => {
+    const { ui, ctx, settings } = settingsHost(t);
+    settings.personas['1.png'] = 'Cloud';
+    const detail = settings.persona_descriptions['1.png'] = { description: 'day' };
+    const commands = ctx.SlashCommandParser.commands;
+    const set = t.mock.method(commands['persona-set'], 'callback');
+    commands['persona-get'].callback = args => {
+        if (args.persona) detail.description = 'night';
+        return args.persona ?? '0.png';
+    };
+    ui.form = draft(list()[1]);
+    ui.switchTo(ui.form.base);
+    await tick();
+    assert.equal(set.mock.callCount(), 0);
+    assert.equal(ui.form.user.body, 'night');
+    assert.equal(ui.alert.textContent, 'stalePersona');
+    assert.ok(ui.modal.open && !ui.loading);
+});
+
+test('two identical notifications after a slow avatar upload cannot confirm an older body', async t => {
+    const { ctx, events, settings, ui, guarded, ack } = settingsHost(t);
+    ctx.eventTypes.PERSONA_UPDATED = 'edited';
+    ui.form.user.body = 'final';
+    ui.change();
+    ui.save(true);
+    await tick();
+    const detail = settings.persona_descriptions['0.png'];
+    detail.description = 'temporary while uploading';
+    const request = ctx.accountStorage.getState();
+    detail.description = 'final';
+    events.emit('edited', '0.png');
+    events.emit('edited', '0.png');
+    ack(request);
+    await tick();
+    assert.ok(ui.loading && ui.modal.open && guarded());
+    ack();
+    await tick();
+    assert.ok(!ui.loading && !ui.modal.open && !guarded());
+    assert.equal(events.listenerCount('edited'), 0);
+});
+
+for (const revisit of [false, true]) {
+    test('gallery uses the displayed version after undoing a draft, revisit=' + revisit, async t => {
+        const prefix = 'a'.repeat(230);
+        const { ui, ctx, settings } = setup(t, [{}, { name: 'Cloud', body: prefix + 'old' }]);
+        let active = '0.png', switches = 0;
+        ctx.SlashCommandParser = { commands: {
+            'persona-get': { callback: a => a.persona ?? active },
+            'persona-set': { callback: (_, id) => { switches++; active = id; } },
+        } };
+        ui.select(ui.items[1]);
+        ui.form.user.notes = 'draft';
+        ui.change();
+        settings.persona_descriptions['1.png'].description = prefix + 'new';
+        ui.refreshSaved();
+        delete ui.form.user.notes;
+        ui.change();
+        assert.equal(ui.dirty, false);
+        assert.equal(ui.form.user.body, prefix + 'old');
+        const cell = () => ui.panel.querySelectorAll('.pmx-tile')[1];
+        if (revisit) cell().querySelector('.pmx-tile-body').click();
+        else cell().querySelector('.pmx-switch').click();
+        await tick();
+        assert.equal(switches, 0);
+        assert.equal(ui.alert.textContent, 'stalePersona');
+        assert.equal(ui.form.user.body, prefix + 'new');
+        assert.ok(ui.modal.open);
+        cell().querySelector('.pmx-switch').click();
+        await tick();
+        assert.equal(switches, 1);
+        assert.equal(active, '1.png');
+        assert.ok(!ui.modal.open);
+    });
+}
+
+test('list bypasses a potentially stale thumbnail only for the overwritten avatar, with no duplicate fallback', async t => {
+    const { ui } = setup(t, [{ name: 'A' }, { name: 'B' }]);
+    const { noteAvatarOverwrite, portrait } = await import('../dist/host.js');
+    noteAvatarOverwrite('0.png');
+    ui.grid = false;
+    ui.draw();
+    const [first, second] = ui.panel.querySelectorAll('.pmx-cover').map(node => node.querySelector('img'));
+    assert.equal(first.src, portrait('0.png'));
+    assert.match(second.src, /^\/thumbnail\?type=persona&file=1\.png$/);
+    first.onerror();
+    assert.equal(first.hidden, true);
+    second.onerror();
+    assert.equal(second.src, portrait('1.png'));
+    second.onerror();
+    assert.equal(second.hidden, true);
+});
+
+// 真实 /api/settings/save 报写入错误时也可能返回 200，前端仍照常发 SETTINGS_UPDATED。
+for (const kind of ['read-only', 'malformed', 'get failed', 'wrong account key', 'no headers']) {
+    test('save and use keeps the draft if the disk cannot confirm it: ' + kind, async t => {
+        const { ctx, ui, ack, guarded, written } = settingsHost(t);
+        let fault = kind;
+        const headers = ctx.getRequestHeaders;
+        if (kind === 'no headers') delete ctx.getRequestHeaders;
+        replaceGlobal(t, 'fetch', async (url, req) => {
+            assert.equal(url, '/api/settings/get');
+            assert.equal(req.method, 'POST');
+            assert.equal(req.cache, 'no-store');
+            assert.equal(req.mode, 'same-origin');
+            assert.equal(req.redirect, 'error');
+            if (fault === 'get failed') return new Response(null, {status:503});
+            if (fault === 'malformed') return Response.json({settings:'not-json'});
+            const accountStorage = fault ? {} : window.savedAccount;
+            return Response.json({settings:JSON.stringify({accountStorage,
+                ...(fault === 'wrong account key' ? {fake:window.savedAccount} : {})})});
+        });
+        ui.form.user.body = 'keep me';
+        ui.change(); ui.save(true); await tick(); ack(); await tick();
+        assert.ok(ui.modal.open && ui.dirty && guarded());
+        assert.equal(ui.form.user.body, 'keep me');
+        assert.equal(ui.alert.textContent, 'settingsPending');
+        assert.equal(ui.panel.querySelector('[data-save]').disabled, false);
+        ctx.getRequestHeaders = headers;
+        fault = '';
+        ui.save(true); await tick(); ack(); await tick();
+        assert.deepEqual(written, ['update']);
+        assert.ok(!ui.modal.open && !ui.dirty && !guarded());
+    });
+}
+
+test('an older read-back cannot release the newer submission or its page guard', async t => {
+    const { ctx, ui, ack, events, guarded } = settingsHost(t);
+    const gate = Promise.withResolvers();
+    let first;
+    ctx.eventTypes.PERSONA_UPDATED = 'edit';
+    replaceGlobal(t,'fetch',async (_,options) => {
+        if (!first) { first = options.signal; await gate.promise; }
+        return Response.json({settings:JSON.stringify({accountStorage:window.savedAccount})});
+    });
+    ui.form.user.body = 'same again';
+    ui.change(); ui.save(true); await tick();
+    const prior = ctx.accountStorage.getState();
+    ack(); await tick();
+    assert.ok(first && !first.aborted);
+    events.emit('edit', {avatarId:'0.png'});
+    assert.notDeepEqual(ctx.accountStorage.getState(),prior);
+    assert.equal(first.aborted, true);
+    gate.resolve(); await tick();
+    assert.ok(ui.loading && ui.modal.open && guarded());
+    ack(); await tick();
+    assert.ok(!ui.modal.open && !guarded());
+});
+
+test('if unrelated account activity postponed dispatch, allow one bounded extension of the confirmation wait', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const {ctx, ui, guarded, ack} = settingsHost(t);
+    ui.form.user.body = 'revised';
+    ui.change(); ui.save(false); await tick();
+    ctx.accountStorage.setItem('unrelated', '1');
+    t.mock.timers.tick(10001); await tick();
+    assert.ok(ui.loading && guarded());
+    t.mock.timers.tick(1300); ack(); await tick();
+    assert.ok(!ui.loading && !ui.dirty && !guarded());
+    ui.form.user.body = 'revised again';
+    ui.change(); ui.save(false); await tick();
+    ctx.accountStorage.setItem('unrelated', '2');
+    t.mock.timers.tick(10001); await tick();
+    ctx.accountStorage.setItem('unrelated', '3');
+    t.mock.timers.tick(10001); await tick();
+    assert.ok(!ui.loading && ui.dirty && guarded());
+    assert.equal(ui.alert.textContent, 'settingsPending');
+});
+
+
+for (const mode of ['commit-late','commit-early','reply-late','outsider','superseded','unmounted','repeat','second-window','unreadable']) {
+    test('verify and bound out-of-order settings saves: ' + mode, async t => {
+        const { watchSaves } = await import('../dist/saves.js');
+        const { ctx, ui, events, guarded, ack } = settingsHost(t);
+        const warnings = [];
+        const dispose = watchSaves(() => warnings.push('review'));
+        t.after(dispose);
+        const before = ctx.accountStorage.getState();
+        const gate = Promise.withResolvers();
+        let disk, reads = 0;
+        replaceGlobal(t, 'fetch', async (url, req) => {
+            assert.equal(url,'/api/settings/get');
+            assert.equal(req.method,'POST');
+            reads++;
+            if (reads === 2 && mode === 'unreadable') return new Response(null,{status:503});
+            if (reads === 2 && ['superseded','unmounted'].includes(mode)) await gate.promise;
+            return Response.json({settings:JSON.stringify({accountStorage:disk})});
+        });
+        ui.form.user.body = 'most recent';
+        ui.change(); ui.save(false); await tick();
+        const newest = ctx.accountStorage.getState();
+        if (mode === 'commit-early') {
+            disk = before;
+            ack(before); await tick();
+            assert.equal(reads,0);
+        } else disk = newest;
+        ack(newest); await tick();
+        if (mode !== 'commit-early') {
+            assert.ok(!ui.dirty && !guarded());
+            assert.equal(events.listenerCount('saved'),1);
+            if (mode === 'second-window') {
+                window.SillyTavern.getContext = () => ({ ...ctx, accountStorage: { ...ctx.accountStorage } });
+            }
+            if (mode !== 'reply-late') disk = mode === 'outsider' ? { ...before, foreign:'other user' } : before;
+            ack(before); await tick();
+        } else assert.ok(ui.loading && guarded());
+        if (mode === 'unmounted') { dispose(); gate.resolve(); await tick(); }
+        if (mode === 'superseded') {
+            ui.form.user.body = 'later still'; ui.change(); ui.save(false); await tick();
+            disk = ctx.accountStorage.getState();
+            gate.resolve(); await tick();
+            ack(); await tick();
+        }
+        const attempted = ['commit-early','commit-late','repeat'].includes(mode);
+        assert.equal(ctx.saveSettingsDebounced.mock.callCount(), (mode==='superseded'||attempted) ? 2 : 1);
+        if (attempted) {
+            assert.notDeepEqual(ctx.accountStorage.getState(), newest);
+            disk = ctx.accountStorage.getState();
+            ack(); await tick();
+            assert.ok(!guarded() && !ui.loading && !ui.dirty);
+            if (mode === 'repeat') { disk = newest; ack(newest); await tick(); }
+            assert.equal(ctx.saveSettingsDebounced.mock.callCount(), 2);
+        }
+        assert.equal(warnings.length, ['repeat','outsider','unreadable'].includes(mode) ? 1 : 0);
+        assert.equal(ui.form.user.body, mode==='superseded'?'later still':'most recent');
+        dispose();
+        assert.equal(events.listenerCount('saved'),0);
+    });
+}
+
+for (const mode of ['confirm','replace','edit','cancel']) {
+    test('a recovered identity is held for review before sharing: ' + mode, async t => {
+        const {ui,ctx,settings} = setup(t, [{ body:'old <script>note</script>' }]);
+        const id='0.png', prefs=ctx.extensionSettings.personaManager;
+        prefs.restoreReview = { [id]:true };
+        prefs.unlinked = { [id]:[{ cardInfo:{ notes:'private',tags:['retired'] } }] };
+        ctx.saveSettingsDebounced=t.mock.fn();
+        ui.items = list(); ui.form=draft(ui.items[0]); ui.draw();
+        ui.export();
+        assert.equal(ui.alert.textContent,'restoreConflict');
+        assert.equal(ui.modal.querySelector('dialog[open]'),null);
+        ui.panel.button('reviewRestore').click();
+        const dialog=ui.modal.querySelector('dialog[open]');
+        assert.ok(dialog);
+        assert.equal(dialog.querySelector('script'),null);
+        assert.equal(dialog.querySelector('.pmx-read').textContent,'old <script>note</script>');
+        if (mode==='replace') settings.persona_descriptions[id]={...settings.persona_descriptions[id]};
+        if (mode==='edit') settings.persona_descriptions[id].description='different';
+        dialog.button(mode==='cancel'?'cancel':'restoreReviewed').click();
+        await tick();
+        assert.equal(!!prefs.restoreReview?.[id],mode!=='confirm');
+        assert.equal(prefs.unlinked[id][0].cardInfo.notes,'private');
+        assert.equal(ui.form.user.notes,undefined);
+        assert.equal(ctx.saveSettingsDebounced.mock.callCount(),mode==='confirm'?1:0);
+        if (mode==='confirm') {
+            assert.equal(ui.panel.button('reviewRestore'),undefined);
+            assert.equal(ui.alert.textContent,'restoreReviewedDone');
+        }
+    });
+}
+
+for (const mode of ['rollback', 'late-ack', 'older-again', 'different-tab', 'unstable', 'after-success']) {
+    test('a save notification crossing a disk read never confirms an obsolete snapshot: ' + mode, async t => {
+        const { watchSaves } = await import('../dist/saves.js');
+        const { ctx, ui, ack, guarded } = settingsHost(t);
+        const warnings = [];
+        t.after(watchSaves(() => warnings.push('review')));
+        const before = ctx.accountStorage.getState(), first = Promise.withResolvers(), next = Promise.withResolvers();
+        const after = mode === 'after-success';
+        let disk, reads = 0;
+        replaceGlobal(t, 'fetch', async () => {
+            const accountStorage = disk;
+            const index = ++reads - Number(after);
+            if (index === 1) await first.promise;
+            if (mode === 'unstable' && index === 2) await next.promise;
+            return Response.json({ settings: JSON.stringify({ accountStorage }) });
+        });
+        ui.form.user.body = 'latest text';
+        ui.change(); ui.save(false); await tick();
+        const latest = disk = ctx.accountStorage.getState();
+        ack(); await tick();
+        if (after) {
+            assert.ok(!ui.dirty && !guarded());
+            ack(before); await tick();
+        }
+        assert.equal(reads, 1 + Number(after));
+        if (mode === 'different-tab') disk = { ...before, 'persona-manager.save': 'stranger' };
+        else if (mode !== 'late-ack') disk = before;
+        ack(mode === 'different-tab' ? disk : before); await tick();
+        first.resolve(); await tick();
+        if (mode === 'unstable') {
+            ack(before); await tick();
+            next.resolve(); await tick();
+        }
+        if (mode === 'older-again') {
+            disk = latest;
+            ack(latest); await tick();
+        }
+        const stop = mode === 'different-tab' || mode === 'unstable';
+        const repair = !stop && mode !== 'late-ack';
+        assert.equal(ctx.saveSettingsDebounced.mock.callCount(), repair ? 2 : 1);
+        if (stop) {
+            assert.ok(ui.dirty && guarded() && !ui.loading);
+            assert.equal(ui.alert.textContent, 'settingsPending');
+        } else {
+            if (repair) {
+                if (!after) assert.ok(guarded() && ui.loading);
+                disk = ctx.accountStorage.getState();
+                assert.notDeepEqual(disk, latest);
+                ack(); await tick();
+            }
+            assert.ok(!ui.dirty && !guarded() && !ui.loading);
+        }
+        assert.equal(reads, 2 + Number(repair) + Number(after));
+        assert.deepEqual(warnings, []);
+        assert.equal(ui.form.user.body, 'latest text');
+    });
+}
+
+for (const phase of ['before-ack', 'during-read']) {
+    test('changing account context cannot dismiss the original draft: ' + phase, async t => {
+        const { ctx, ui, ack, guarded, events } = settingsHost(t);
+        const gate = Promise.withResolvers();
+        let reads = 0;
+        replaceGlobal(t, 'fetch', async () => {
+            reads++;
+            await gate.promise;
+            return Response.json({ settings: JSON.stringify({ accountStorage: window.savedAccount }) });
+        });
+        ui.form.user.body = 'original account';
+        ui.change(); ui.save(true); await tick();
+        const switchAccount = () => {
+            window.SillyTavern.getContext = () => ({ ...ctx, accountStorage: { ...ctx.accountStorage } });
+        };
+        if (phase === 'before-ack') switchAccount();
+        ack(); await tick();
+        if (phase === 'during-read') switchAccount();
+        gate.resolve(); await tick();
+        assert.ok(ui.dirty && ui.modal.open && guarded() && !ui.loading);
+        assert.equal(ui.alert.textContent, 'settingsPending');
+        assert.equal(ui.form.user.body, 'original account');
+        assert.equal(events.listenerCount('saved'), 0);
+        assert.equal(ctx.saveSettingsDebounced.mock.callCount(), 1);
+        assert.equal(reads, phase === 'during-read' ? 1 : 0);
+    });
+}

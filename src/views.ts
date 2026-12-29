@@ -2,7 +2,7 @@ import { button, icon, make } from './dom.js';
 import { artwork, artUrl } from './art.js';
 import { api, favoriteIds, hasSameName, linkedPreferences, linkFlags, portrait, remember, sameNameNumbers, setSort, worlds, type Item } from './host.js';
 import { actions, bookButton, editorTools, reviewExtras, stateIcons, tools } from './management.js';
-import { pendingExtras } from './connections.js';
+import { isRestoreConflict, pendingExtras } from './connections.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
 import type { Book } from './lore.js';
@@ -140,11 +140,12 @@ export function textReader(original = '') {
 function coverImage(s: Library, id: string, context: ReturnType<typeof api>, lazy?: IntersectionObserver) {
     const saved = artwork(id, linkedPreferences(id, context).illustrations ?? null);
     const native = portrait(id);
+    const thumb = !s.grid && portrait(id, true, context);
     const staged = s.form.id === id ? s.form.art : undefined;
     // 封面缺失时只回退到原生头像，避免滚动卡册时自动解码大幅原件。
     const candidates = s.grid
         ? [staged?.url, saved && artUrl(saved, true), native]
-        : [staged && s.form.preview, portrait(id, true), native];
+        : [staged && s.form.preview, thumb !== native && thumb, native];
     const links = candidates.filter((url): url is string => !!url);
     const image = picture('', true);
     if (s.grid && lazy && !staged) {
@@ -798,6 +799,7 @@ function cardInfo(s: Library) {
         section.hidden = !f.notesOpen;
         if (!f.notesOpen || section.childElementCount) return;
         const notes = make('textarea');
+        notes.id = 'pmx-notes-text';
         notes.rows = 4;
         notes.maxLength = notesLimit;
         notes.title = s.tr('textLimit');
@@ -1077,6 +1079,12 @@ export function drawEditor(s: Library) {
     const outside = make('p', 'pmx-muted pmx-filter-note', s.tr('outsideFilter'));
     outside.setAttribute('role', 'status');
     scroll.append(outside, identity(s));
+    if (f.id && isRestoreConflict(api(), f.id)) {
+        const notice = make('div', 'pmx-line pmx-wrap');
+        notice.append(make('p', 'pmx-warning pmx-fill', s.tr('restoreConflict')),
+            button(s.tr('reviewRestore'), () => s.reviewRestored(), 'note'));
+        scroll.append(notice);
+    }
     if (f.id && pendingExtras(api()).some(row => row.id === f.id)) {
         const notice = make('div', 'pmx-line pmx-wrap');
         notice.append(make('p', 'pmx-warning pmx-fill', s.tr('unlinkedExtras')),
@@ -1129,10 +1137,7 @@ export function drawEditor(s: Library) {
         if (previous) return;
         const use = button(s.tr(!f.id || s.dirty ? 'saveUse' : 'use'), () => {
             if (!f.id || s.dirty) s.save(true);
-            else {
-                const item = s.items.find(item => item.id === f.id);
-                if (item) s.switchTo(item);
-            }
+            else s.switchTo(f.base); // 核对当前详情里看到的版本，列表可能已经刷新。
         }, 'swap', 'pmx-primary');
         use.dataset.use = '';
         bar.append(use);

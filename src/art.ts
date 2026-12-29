@@ -73,46 +73,47 @@ function uniqueKey() {
     return Array.from(random, n => n.toString(16).padStart(2, '0')).join('');
 }
 
-async function send(endpoint: 'upload' | 'delete', body: BodyInit) {
+async function send(endpoint: 'upload' | 'delete', body: BodyInit, signal?: AbortSignal) {
     return fetch('/api/images/' + endpoint, {
-        method: 'POST', headers: api().getRequestHeaders(), mode: 'same-origin', redirect: 'error', cache: 'no-store', body,
+        method: 'POST', headers: api().getRequestHeaders(), mode: 'same-origin', redirect: 'error', cache: 'no-store', body, signal: signal ?? null,
     });
 }
 
+type Upload = { path: string; blob: Blob; confirmed: boolean };
+type Attempt = { key: string; owner: ReturnType<typeof api>['powerUserSettings']; files: Upload[] };
+// 每张草稿只留最近一次未确认的清理，放弃草稿时一同释放。
+const pendingCleanup = new WeakMap<Source, Attempt>();
+
 // 回执可能在文件写入后中断。只核对本次随机生成的路径，绝不读取或删除响应提供的其他地址。
-async function uploadedBytesMatch(blob: Blob, path: string) {
-    return boundedRead(new AbortController(), async signal => {
-        const file = await fetchImage(path, signal, 'photoFail');
-        if (file.size !== blob.size) return false;
-        const step = 256 * 1024;
-        for (let i = 0; i < file.size; i += step) {
-            if (signal.aborted) return false;
-            const a = new Uint8Array(await blob.slice(i, i + step).arrayBuffer());
-            const b = new Uint8Array(await file.slice(i, i + step).arrayBuffer());
-            for (let j = 0; j < a.length; j++) if (a[j] !== b[j]) return false;
-        }
-        return true;
-    }).catch(() => false);
+async function uploadedBytesMatch({ blob, path }: Upload, signal: AbortSignal) {
+    const file = await fetchImage(path, signal, 'photoFail');
+    if (file.size !== blob.size) return false;
+    const step = 256 * 1024;
+    for (let i = 0; i < file.size; i += step) {
+        if (signal.aborted) return false;
+        const a = new Uint8Array(await blob.slice(i, i + step).arrayBuffer());
+        const b = new Uint8Array(await file.slice(i, i + step).arrayBuffer());
+        for (let j = 0; j < a.length; j++) if (a[j] !== b[j]) return false;
+    }
+    return true;
 }
 
-async function upload(blob: Blob, path: string, paths: string[]) {
+async function upload(blob: Blob, path: string, attempt: Attempt) {
     const filename = path.slice(base.length);
     const format = filename.slice(filename.lastIndexOf('.') + 1);
     const encoded = await dataUrl(blob);
     // Base64 不含引号，用 Blob 拼合请求，避免 stringify 再复制整张原图的大字符串。
     const prefix = JSON.stringify({ ch_name: folder, filename, format }).slice(0, -1);
     const body = new Blob([prefix, ',"image":"', encoded.slice(encoded.lastIndexOf(',') + 1), '"}'], { type: 'application/json' });
-    try {
-        const response = await send('upload', body);
-        if (response.ok && (await response.json())?.path === path) {
-            paths.push(path);
-            return;
-        }
-    } catch {
-        // 请求中断或回执损坏时仍有可能已经写入。
-    }
-    if (await uploadedBytesMatch(blob, path)) paths.push(path);
-    throw new Error('artSaveFail');
+    const file = { path, blob, confirmed: false };
+    attempt.files.push(file);
+    const response = await send('upload', body);
+    if (!response.ok || (await response.json())?.path !== path) throw new Error('artSaveFail');
+    file.confirmed = true;
+}
+
+export function inheritArtwork(id: string, from: string) {
+    if (!Object.hasOwn(linkedPreferences(id).illustrations ?? {}, id)) linkArtwork(id, artwork(from));
 }
 
 export function linkArtwork(id: string, art?: Artwork) {
@@ -126,7 +127,8 @@ export function linkArtwork(id: string, art?: Artwork) {
 
 function samePixels(expected: HTMLImageElement | ImageBitmap, actual: HTMLImageElement) {
     const { naturalWidth: width, naturalHeight: height } = actual;
-    if (!width || !height || width > 1024 || height > 1024) return false;
+    // 复制原生头像时可能没有经过管理器的 1024 像素缩放，仍按导入图上限和分条预算核对。
+    if (!width || !height || width > 12288 || height > 12288 || width * height > 20_000_000) return false;
     // 原尺寸分条逐像素核对，眼睛、饰品等局部修改不会被整图均值掩盖。单次回读最多 1 MiB。
     const rows = Math.min(height, Math.floor(128 * 1024 / width));
     const options = { willReadFrequently: true };
@@ -197,9 +199,48 @@ export async function confirmAvatar(id: string, preview: string, card?: Blob) {
     if (!await avatarMatches(id, preview, { uploaded: card })) throw new Error('avatarPending');
 }
 
-// 只回收本次尝试中新建、已由服务器确认或逐字节核实且未绑定的文件。
-async function undo(paths: string[]) {
-    await Promise.allSettled(paths.map(path => send('delete', JSON.stringify({ path }))));
+function inUse({ owner, key }: Attempt) {
+    const ctx = api();
+    if (owner !== ctx.powerUserSettings) return true;
+    const prefs = ctx.extensionSettings?.personaManager;
+    return Object.values(prefs?.illustrations ?? {}).some(art => art?.key === key) ||
+        Object.values(prefs?.unlinked ?? {}).some(rows => Array.isArray(rows) && rows.some(row => row?.illustration?.key === key));
+}
+
+// 一次清理共用一个截止时间。失败后只在同一草稿主动重试时再查一次，旧回执不能证明现在的文件仍归本次上传。
+async function undo(attempt: Attempt, retry = false) {
+    const remaining = new Set(attempt.files);
+    let protectedFile = false;
+    await boundedRead(new AbortController(), signal => Promise.allSettled(attempt.files.map(async file => {
+        let matches = !retry && file.confirmed;
+        if (!matches && !inUse(attempt)) {
+            try { matches = await uploadedBytesMatch(file, signal); }
+            catch (error) {
+                // 同源文件路由明确回复 404 时没有可回收的文件。断线和 5xx 仍要保留核对机会。
+                if (error instanceof Error && error.cause === 404) remaining.delete(file);
+                return;
+            }
+        }
+        if (!matches || inUse(attempt)) {
+            protectedFile = true;
+            remaining.delete(file); // 已有关联或同名异图，永远不再碰它。
+            return;
+        }
+        if (signal.aborted) return;
+        const response = await send('delete', JSON.stringify({ path: file.path }), signal);
+        if (response.ok || response.status === 404) remaining.delete(file);
+    })), 5000).catch(() => {});
+    return { protectedFile, files: [...remaining] };
+}
+
+async function rollback(source: Source, attempt: Attempt, error: unknown): Promise<never> {
+    if (!attempt.files.length) throw error;
+    const { files, protectedFile } = await undo(attempt);
+    if (files.length) pendingCleanup.set(source, { ...attempt, files });
+    if (files.length || protectedFile) {
+        throw new Error(error instanceof Error ? error.message : 'failed', { cause: 'artCleanupPending' });
+    }
+    throw error;
 }
 
 export async function storeWithArtwork(pending: DraftArt | undefined, write: () => Promise<string>, verify?: () => void) {
@@ -210,14 +251,18 @@ export async function storeWithArtwork(pending: DraftArt | undefined, write: () 
         key: uniqueKey(), width, height, format, crop,
         scaled: Math.max(width, height) > 1024 || source.image.size > 3 * 1024 * 1024,
     };
-    const paths: string[] = [];
+    const attempt: Attempt = { key: art.key, owner: api().powerUserSettings, files: [] };
     if (!saved) {
+        const previous = pendingCleanup.get(source);
+        if (previous) {
+            pendingCleanup.delete(source);
+            await undo(previous, true);
+        }
         try {
-            await upload(source.image, artUrl(art), paths);
-            if (art.scaled) await upload(source.preview, artUrl(art, true), paths);
+            await upload(source.image, artUrl(art), attempt);
+            if (art.scaled) await upload(source.preview, artUrl(art, true), attempt);
         } catch {
-            await undo(paths);
-            throw new Error('artSaveFail');
+            return rollback(source, attempt, new Error('artSaveFail'));
         }
     }
     let id: string;
@@ -227,8 +272,7 @@ export async function storeWithArtwork(pending: DraftArt | undefined, write: () 
         verify?.();
         if (!hasItem(id)) throw new Error('saveFail');
     } catch (error) {
-        await undo(paths);
-        throw error;
+        return rollback(source, attempt, error);
     }
     linkArtwork(id, art);
     return id;

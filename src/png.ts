@@ -6,6 +6,9 @@ const header = [137, 80, 78, 71, 13, 10, 26, 10];
 const letters = new TextDecoder('ascii');
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const maxEncoded = 8 * 1024 * 1024;
+// 酒馆把 V2 的正文、注释等兼容字段再写到根层，同时嵌入 chara 和 ccv3。
+// 双格式输入只解码首选的 ccv3，允许它多带 3 MiB 原始 JSON。导出、单块和总文件限制不变。
+const maxPaired = 12 * 1024 * 1024;
 export const inputLimit = imageLimit;
 const maxPixels = 20_000_000;
 const portraitLimit = 3 * 1024 * 1024;
@@ -156,7 +159,6 @@ function binaryBytes(text: string) {
 }
 
 function decode(payload: Uint8Array) {
-    if (payload.length > maxEncoded) throw new Error('tooMuchText');
     let obj: unknown;
     try {
         obj = JSON.parse(utf8.decode(binaryBytes(letters.decode(payload))));
@@ -169,7 +171,7 @@ const keep = new Set(['IHDR', 'PLTE', 'sRGB', 'iCCP', 'gAMA', 'cHRM', 'tRNS', 's
 type Block = Uint8Array<ArrayBuffer>;
 type Range = [number, number];
 type Layout = {
-    spans: Range[]; bytes: number; card: Range | undefined; resize: ImageBitmapOptions | undefined;
+    spans: Range[]; bytes: number; card: Range | undefined; paired: boolean; resize: ImageBitmapOptions | undefined;
     pixels: Range[]; rowBytes: number;
     width: number; height: number; hasExif: boolean; hasIcc: boolean; needsSrgb: boolean;
     prefixCrc: number | undefined; endCrc: number;
@@ -274,7 +276,7 @@ function* scan(total: number, archive: boolean): Generator<void, Layout, Block> 
         if (type === 'IEND') {
             if (size || !pixels.length || end + 4 !== total) throw new Error('badPng');
             return { spans, bytes, pixels, rowBytes, width, height, hasExif, hasIcc, needsSrgb: hasIcc || (customGamma && !srgb),
-                resize, card: slots.get('ccv3') ?? slots.get('chara'),
+                resize, card: slots.get('ccv3') ?? slots.get('chara'), paired: slots.size === 2,
                 prefixCrc, endCrc: sum };
         }
         offset = end + 4;
@@ -352,6 +354,12 @@ function compose(layout: Layout, source: Block | Blob, input = source) {
     return { hasExif: layout.hasExif, hasIcc: layout.hasIcc, needsSrgb: layout.needsSrgb, matches, save, image, verifyPixels };
 }
 
+function cardRange({ card, paired }: Layout) {
+    if (!card) throw new Error('notCard');
+    if (card[1] - card[0] > (paired ? maxPaired : maxEncoded)) throw new Error('tooMuchText');
+    return card;
+}
+
 export function inspectPng(buffer: ArrayBuffer, source?: Blob, archive = false) {
     return inspectBytes(new Uint8Array(buffer), source, archive);
 }
@@ -362,13 +370,12 @@ function inspectBytes(bytes: Block, source: Blob | undefined, archive: boolean, 
     it.next();
     const step = it.next(bytes);
     if (!step.done) throw new Error('badPng');
-    const { card } = step.value;
+    const layout = step.value;
     return {
-        resize: step.value.resize,
-        ...compose(step.value, source ?? bytes, input),
+        resize: layout.resize,
+        ...compose(layout, source ?? bytes, input),
         read() {
-            if (!card) throw new Error('notCard');
-            return decode(bytes.subarray(...card));
+            return decode(bytes.subarray(...cardRange(layout)));
         },
     };
 }
@@ -407,10 +414,7 @@ export async function inspectFile(source: Blob, archive = false) {
         resize: layout.resize,
         ...compose(layout, source),
         async read() {
-            const { card } = layout;
-            if (!card) throw new Error('notCard');
-            if (card[1] - card[0] > maxEncoded) throw new Error('tooMuchText');
-            return decode(new Uint8Array(await source.slice(...card).arrayBuffer()));
+            return decode(new Uint8Array(await source.slice(...cardRange(layout)).arrayBuffer()));
         },
     };
 }

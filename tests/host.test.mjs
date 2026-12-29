@@ -444,6 +444,19 @@ test('a successful delete with no successor does not mistake the first new profi
     assert.equal(await current(), second);
 });
 
+test('a different owner occupying the ID when deletion finishes is not mistaken for cancellation', async t => {
+    const { host, on } = setupInfo(t);
+    const p = host.powerUserSettings;
+    on('delete', () => {
+        p.personas[first] = '新姓名';
+        p.persona_descriptions[first] = { description:'新内容' };
+        return 'true';
+    });
+    assert.equal(await remove(first), false);
+    assert.equal(await current(), '');
+    await assert.rejects(toggleLock(first,'chat'), /missing/);
+});
+
 test('cancelling or failing a delete leaves the original persona usable', async t => {
     const { state, on } = setupInfo(t);
     state.request = () => new Response('ok');
@@ -1143,6 +1156,59 @@ test('a name-only persona accepts its own first save of notes, tags, native fiel
     }
 });
 
+test('switching or saving during native restore leaves the description slot free and the draft intact', async t => {
+    const { host, state, on, calls, info, saves, requests } = setupInfo(t);
+    const { Library, draft } = await import('../dist/library.js');
+    const input = { files: [{ size: 9 * 1024 * 1024, text: assert.fail }] };
+    const previous = globalThis.document;
+    globalThis.document = { querySelector: selector => selector === '#personas_restore_input' ? input : null };
+    t.after(() => { if (previous) globalThis.document = previous; else delete globalThis.document; });
+    const rows = host.powerUserSettings.persona_descriptions;
+    const full = rows[first];
+    delete rows[first];
+    const [partial, other] = list();
+    host.eventTypes.PERSONA_RENAMED = 'rename';
+    state.active = second;
+    on('set', (_, id) => { state.active = id; });
+    await assert.rejects(activate(first), /restorePending/);
+    await assert.rejects(duplicate(first), /restorePending/);
+    await assert.rejects(remove(first), /restorePending/);
+    const { buildBackup } = await import('../dist/backup.js');
+    await assert.rejects(buildBackup(new AbortController().signal, assert.fail), /restorePending/);
+    for (const edit of [{ notes: 'draft' }, { tags: ['tag'] }, { name: 'New', body: 'body' }]) {
+        await assert.rejects(storePerson(first, { ...partial.user, ...edit }, '', null, partial), /restorePending/);
+    }
+    const form = draft(partial);
+    form.user.notes = 'draft';
+    form.book = normalizeBook(lore, 'New book');
+    form.embed = true;
+    const editor = { form, dirty: true, task(run) { this.run = run(); } };
+    Library.prototype.save.call(editor, true);
+    await assert.rejects(editor.run, /restorePending/);
+    assert.ok(editor.dirty);
+    assert.equal(form.user.notes, 'draft');
+    assert.equal(requests.length, 0);
+    assert.equal(saves(), 0);
+    assert.ok(calls.every(call => call.name === 'get'));
+    assert.deepEqual(info(), {});
+    assert.ok(!Object.hasOwn(rows, first));
+
+    await activate(second);
+    await storePerson(second, { ...other.user, notes: 'unrelated' }, '', null, other);
+    assert.equal(info()[second].notes, 'unrelated');
+    if (!(first in rows)) rows[first] = full;
+    await activate(first);
+    assert.equal(state.active, first);
+    assert.equal(list()[0].user.body, full.description);
+    await assert.rejects(storePerson(first, form.user, '', null, partial), /conflict/);
+
+    input.files = [];
+    host.powerUserSettings.personas['old.png'] = 'Legacy';
+    const legacy = list().at(-1);
+    await storePerson(legacy.id, { ...legacy.user, notes: 'mine' }, '', null, legacy);
+    assert.equal(info()[legacy.id].notes, 'mine');
+});
+
 test('a favorite never claims the missing descriptor between the native name and description passes', async t => {
     const { host, saves } = setupInfo(t);
     const { favoriteIds, forgetFavorite } = await import('../dist/host.js');
@@ -1583,4 +1649,435 @@ test('cancelled book reads skip late normalization and withdrawn bindings stop e
     state.books=['Library'];
     host.powerUserSettings.persona_descriptions[first].lorebook='Other';
     assert.equal(stillBound(first,'Library'),false);
+});
+
+test('a confirmed deletion that returns false reports failure without misreading another dialog', async t => {
+    const { state, on, host } = setup(t);
+    const dialogs = [{ type: 2, result: 1 }];
+    host.Popup = { util: { popups: dialogs } };
+    host.POPUP_TYPE = { CONFIRM: 2 };
+    host.POPUP_RESULT = { AFFIRMATIVE: 1 };
+    state.request = () => new Response(null);
+    for (const answer of [0, null, 1]) {
+        on('delete', async args => {
+            assert.equal(args.silent, 'false');
+            const own = { type: 2 };
+            dialogs.push(own);
+            await Promise.resolve();
+            own.result = answer;
+            dialogs.pop();
+            return 'false';
+        });
+        if (answer === 1) await assert.rejects(remove(first), /deleteFailed/);
+        else assert.equal(await remove(first), false);
+    }
+    on('delete', () => 'false');
+    assert.equal(await remove(first), false);
+    assert.equal(host.powerUserSettings.personas[first], 'Alex');
+});
+
+async function nativeClient(t) {
+    const { registerHooks } = await import('node:module');
+    const url = 'data:text/javascript,' + encodeURIComponent(
+        'export let user_avatar; let callbacks;' +
+        'export function set(id,handlers){user_avatar=id;callbacks=handlers}' +
+        'export function setUserName(value,opts){callbacks.rename(value,opts)}' +
+        'export function setPersonaDescription(){callbacks.redraw()}');
+    const hook = registerHooks({ resolve(path, context, next) {
+        if (path === '/script.js' || path === '/scripts/personas.js') return { url, shortCircuit: true };
+        return next(path, context);
+    } });
+    const live = await import(url);
+    t.after(() => { live.set(undefined); hook.deregister(); });
+    return live;
+}
+
+async function reuseAvatar(t) {
+    const test = setupInfo(t);
+    const { host, state, on } = test;
+    const p = host.powerUserSettings;
+    const live = await nativeClient(t);
+    host.name1 = 'Alex';
+    host.accountStorage = {};
+    const actions = {
+        rename: t.mock.fn(name => { host.name1 = name; }),
+        redraw: t.mock.fn(() => {
+            if (p.persona_description_position === 1) p.persona_description_position = 0;
+        }),
+    };
+    live.set(first, actions);
+    Object.assign(p, {
+        persona_description: 'One', persona_description_position: 4, persona_description_depth: 5,
+        persona_description_role: 1, persona_description_lorebook: 'Library',
+    });
+    on('get', args => args.persona ?? (p.personas[state.active] ? state.active : Object.keys(p.personas)[0] ?? ''));
+    on('delete', () => {
+        delete p.personas[first];
+        delete p.persona_descriptions[first];
+        return 'true';
+    });
+    on('set', (_, id) => { assert.equal(id, first); }); // Same ID. Native 1.20.2 returns without applying the row.
+    on('update', assert.fail); // A reselect must not rewrite stored profiles or emit edit events.
+    await remove(first);
+    p.personas[first] = '秋';
+    p.persona_descriptions[first] = {
+        title:'原样保留', description:'{{user}} | 恢复\n正文', position:3, depth:0, role:2, lorebook:'丙书',
+        connections:[{ type:'character', id:'map.png' }],
+    };
+    assert.equal(await current(), '');
+    return { ...test, p, live, actions };
+}
+
+test('reusing the current avatar after deletion applies the restored persona without selecting a different card', async t => {
+    const { host, p, actions, calls } = await reuseAvatar(t);
+    const rows = structuredClone(p.persona_descriptions);
+    await activate(first);
+    assert.equal(await current(), first);
+    assert.deepEqual([host.name1, p.persona_description, p.persona_description_position,
+        p.persona_description_depth, p.persona_description_role, p.persona_description_lorebook],
+    ['秋', rows[first].description, 3, 0, 2, '丙书']);
+    assert.deepEqual(p.persona_descriptions, rows);
+    assert.equal(actions.rename.mock.callCount(), 1);
+    assert.equal(actions.redraw.mock.callCount(), 1);
+    assert.deepEqual(calls.filter(x => x.name === 'set').map(x => x.value), [first]);
+    const edits = calls.filter(x => x.name === 'update').length;
+    host.name1 = '临时姓名';
+    await activate(first);
+    assert.equal(host.name1, '临时姓名');
+    assert.equal(actions.rename.mock.callCount(), 1);
+    assert.equal(actions.redraw.mock.callCount(), 1);
+    assert.equal(calls.filter(x => x.name === 'update').length, edits);
+});
+
+test('restoring the same name with empty fields clears old injection settings and normalizes the legacy position', async t => {
+    const { p, actions } = await reuseAvatar(t);
+    p.personas[first] = 'Alex';
+    p.persona_descriptions[first] = { description:'', position:1, depth:2, role:0, lorebook:'' };
+    await activate(first);
+    assert.equal(await current(), first);
+    assert.deepEqual([p.persona_description,p.persona_description_position,p.persona_description_depth,
+        p.persona_description_role,p.persona_description_lorebook], ['',0,2,0,'']);
+    assert.equal(p.persona_descriptions[first].position,1);
+    assert.equal(actions.rename.mock.callCount(),0);
+});
+
+test('an unconfirmed name blocks both current identity and message sync until a successful retry', async t => {
+    const { actions, host, p } = await reuseAvatar(t);
+    const { matchesSelection } = await import('../dist/connections.js');
+    const rename = actions.rename;
+    actions.rename = () => {};
+    await assert.rejects(activate(first), /switchFail/);
+    assert.equal(await current(),'');
+    assert.equal(matchesSelection(first,p),false);
+    assert.equal(host.name1,'Alex');
+    actions.rename = rename;
+    await activate(first);
+    assert.equal(await current(),first);
+    assert.equal(host.name1,'秋');
+});
+
+test('confirming an already aligned replacement never asks the host to resave unchanged settings', async t => {
+    const { p, saves, actions } = await reuseAvatar(t);
+    p.personas[first] = 'Alex';
+    p.persona_descriptions[first] = { description:'One', position:4, depth:5, role:1, lorebook:'Library' };
+    const before = saves();
+    await activate(first);
+    assert.equal(await current(), first);
+    assert.equal(actions.rename.mock.callCount(), 0);
+    assert.equal(saves(), before);
+});
+
+test('an interrupted redraw is retried before the reused owner can be confirmed', async t => {
+    const { actions, p } = await reuseAvatar(t);
+    const redraw = actions.redraw;
+    actions.redraw = () => { throw Error('redraw interrupted'); };
+    await assert.rejects(activate(first), /redraw interrupted/);
+    assert.equal(await current(), '');
+    actions.redraw = redraw;
+    await activate(first);
+    assert.equal(redraw.mock.callCount(), 1);
+    assert.equal(p.persona_description, p.persona_descriptions[first].description);
+    assert.equal(await current(), first);
+});
+
+test('reused avatars cannot be confirmed if their descriptor or the chat changes during lookup', async t => {
+    const { p, host, on, actions } = await reuseAvatar(t);
+    const chat = host.chatMetadata;
+    on('set', () => { host.chatMetadata = {}; });
+    await assert.rejects(activate(first, () => host.chatMetadata === chat), /staleAction/);
+    assert.equal(await current(),'');
+    on('set', () => { p.persona_descriptions[first] = {...p.persona_descriptions[first],description:'覆盖'}; });
+    await assert.rejects(activate(first), /staleAction|switchFail/);
+    assert.equal(await current(),'');
+    assert.equal(actions.rename.mock.callCount(),0);
+    assert.equal(p.persona_description,'One');
+});
+
+test('conversion of a renamed active persona applies the native name only to the converted owner', async t => {
+    const { host } = setupInfo(t);
+    const live = await nativeClient(t);
+    const rename = t.mock.fn(name => { host.name1 = name; });
+    host.name1 = '改名';
+    host.accountStorage = {};
+    const p = host.powerUserSettings;
+    p.persona_descriptions[first] = {description:'新正文',position:0,depth:2,role:0,lorebook:''};
+    p.persona_description = '新正文';
+    live.set(second,{rename});
+    await refreshConverted(first);
+    assert.equal(host.name1,'改名');
+    live.set(first,{rename});
+    await refreshConverted(first);
+    assert.equal(host.name1,'Alex');
+    assert.equal(rename.mock.callCount(),1);
+    await refreshConverted(first);
+    assert.equal(rename.mock.callCount(),1);
+});
+
+test('native user_avatar beats the previous selection while the host redraws a greeting', async t => {
+    const live = await nativeClient(t);
+    const { host, calls, on } = setup(t);
+    host.accountStorage = {};
+    host.name1 = 'Alex';
+    host.powerUserSettings.personas[second] = 'ÁLPHA.PNG';
+    const target = list()[0];
+    on('get', a => {
+        if (a.persona) queueMicrotask(() => live.set(second));
+        return a.persona ?? second;
+    });
+    for (const op of ['set', 'delete', 'duplicate', 'update']) on(op, assert.fail);
+    for (const action of [() => activate(first), () => remove(first), () => duplicate(first),
+        () => storePerson(first, { ...target.user, body:'new' }, target.world, null, target)]) {
+        live.set(first);
+        await assert.rejects(action(), /avatarCollision/);
+    }
+    assert.ok(calls.every(x => x.name === 'get'));
+    assert.equal(host.powerUserSettings.persona_descriptions[second].description, 'Two');
+});
+
+test('a slow native avatar refresh does not split the rename and the remaining edits across saves', async t => {
+    const { EventEmitter } = await import('node:events');
+    const { host, on } = setup(t);
+    host.eventSource = new EventEmitter();
+    Object.assign(host.eventTypes, {PERSONA_RENAMED:'renamed', PERSONA_UPDATED:'updated'});
+    const listRefresh = Promise.withResolvers();
+    const item = list()[0], detail = host.powerUserSettings.persona_descriptions[first];
+    on('update', async args => {
+        if (args.name) host.powerUserSettings.personas[first] = args.name;
+        if (args.description) detail.description = args.description;
+        host.eventSource.emit('updated', first);
+        if (args.name) await listRefresh.promise;
+        return first;
+    });
+    const saving = storePerson(first, { ...item.user, name:'Cloud', body:'same batch' }, item.world, null, item);
+    try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(host.powerUserSettings.personas[first], 'Cloud');
+        assert.equal(detail.description, 'same batch');
+    } finally {
+        listRefresh.resolve();
+        await saving;
+    }
+    assert.equal(host.eventSource.listenerCount('updated'), 0);
+});
+
+test('both committed edits and the requested identity precede the second slow list refresh', async t => {
+    const { EventEmitter } = await import('node:events');
+    const { Library, draft } = await import('../dist/library.js');
+    const { host, state, on } = setup(t);
+    host.eventSource = new EventEmitter();
+    Object.assign(host.eventTypes, { PERSONA_RENAMED:'renamed', PERSONA_UPDATED:'updated' });
+    const listRefresh = Promise.withResolvers();
+    const item = list()[1], detail = host.powerUserSettings.persona_descriptions[second];
+    const form = draft(item);
+    Object.assign(form.user, { name:'Cloud', body:'fresh' });
+    const ui = { form, dirty:true, abort:new AbortController(), modal:{close(){}},
+        task(fn) { this.run = fn(); }, releasePhoto() {} };
+    on('set', (_, id) => { state.active = id; });
+    on('update', async args => {
+        if (args.name) host.powerUserSettings.personas[second] = args.name;
+        if (args.description) detail.description = args.description;
+        host.eventSource.emit('updated', second);
+        if (args.description) await listRefresh.promise;
+        return second;
+    });
+    Library.prototype.save.call(ui, true);
+    try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(detail.description, 'fresh');
+        assert.equal(state.active, second);
+        assert.equal(host.eventSource.listenerCount('updated'), 0);
+    } finally {
+        listRefresh.resolve();
+        await ui.run;
+    }
+});
+
+test('a failed list refresh after a confirmed split edit is still reported', async t => {
+    const { EventEmitter } = await import('node:events');
+    const { host, on } = setup(t);
+    host.eventSource = new EventEmitter();
+    Object.assign(host.eventTypes, { PERSONA_RENAMED:'renamed', PERSONA_UPDATED:'updated' });
+    const failed = Promise.withResolvers();
+    const item = list()[0], detail = host.powerUserSettings.persona_descriptions[first];
+    on('update', async args => {
+        if (args.name) host.powerUserSettings.personas[first] = args.name;
+        if (args.description) detail.description = args.description;
+        host.eventSource.emit('updated', first);
+        if (args.description) await failed.promise;
+        return first;
+    });
+    const receipt = {};
+    const saving = storePerson(first, { ...item.user, name:'Rain', body:'kept' }, item.world, null, item, receipt);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(receipt.id, first);
+    failed.reject(new Error('list offline'));
+    assert.equal(await saving, first);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(receipt.lateFailure, true);
+    assert.equal(detail.description, 'kept');
+    assert.equal(host.eventSource.listenerCount('updated'), 0);
+});
+
+function copyReader(t, onEncode = () => {}) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'FileReader');
+    Object.defineProperty(globalThis, 'FileReader', { configurable: true, value: class {
+        async readAsDataURL(file) {
+            this.result = 'data:' + file.type + ';base64,' + Buffer.from(await file.arrayBuffer()).toString('base64');
+            onEncode();
+            this.onload();
+        }
+    } });
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, 'FileReader', previous);
+        else delete globalThis.FileReader;
+    });
+}
+
+for (const id of ['Plain.PNG', '天 蓝#?%20.PNG']) {
+    test('copy takes the original no-store pixels and keeps the complete native profile for ' + id, async t => {
+        const { host, on, state, requests, info } = setupInfo(t, { [id]: { notes: text, tags: ['Blue', '海'] } });
+        copyReader(t);
+        const settings = host.powerUserSettings, other = id.toLowerCase(), target = 'result.png';
+        settings.personas[other] = 'Other';
+        settings.personas[id] = 'Alex';
+        settings.persona_descriptions[id] = structuredClone(settings.persona_descriptions[first]);
+        state.request = (path, init) => new Response(init.cache === 'no-store' ? 'current' : 'stale',
+            { headers: { 'Content-Type': 'image/png' } });
+        on('duplicate', assert.fail);
+        on('create', args => {
+            assert.deepEqual(args, {
+                name: 'Alex', title: 'First', description: 'One', descriptionPosition: '4', descriptionDepth: '5',
+                descriptionRole: '1', lorebook: 'Library', select: 'false', avatarPromptResize: 'false',
+                avatar: 'data:image/png;base64,' + Buffer.from('current').toString('base64'),
+            });
+            settings.personas[target] = args.name;
+            settings.persona_descriptions[target] = { description: args.description, title: args.title, position: 4,
+                depth: 5, role: 1, lorebook: args.lorebook };
+            return target;
+        });
+        const receipt = {};
+        assert.equal(await duplicate(id, receipt), target);
+        assert.equal(await receipt.photo.text(), 'current');
+        assert.equal(receipt.created.id, target);
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0].url, portrait(id));
+        assert.deepEqual([requests[0].init.cache, requests[0].init.mode, requests[0].init.redirect],
+            ['no-store', 'same-origin', 'error']);
+        assert.deepEqual(info()[target], info()[id]);
+        assert.equal(settings.persona_descriptions[target].connections, undefined);
+        assert.equal(state.active, first);
+    });
+}
+
+for (const when of ['read', 'encoding', 'missing image', 'empty image']) {
+    test('binary copy cannot create a stale or empty replacement during ' + when, async t => {
+        const { host, state, calls, on } = setupInfo(t);
+        const rows = host.powerUserSettings.persona_descriptions;
+        copyReader(t, () => { if (when === 'encoding') rows[first].description = 'edited'; });
+        state.request = () => {
+            if (when === 'read') rows[first] = structuredClone(rows[first]);
+            if (when === 'missing image') return new Response(null, { status: 404 });
+            return new Response(when === 'empty image' ? '' : 'pixels', { headers: { 'Content-Type': 'image/png' } });
+        };
+        on('duplicate', assert.fail);
+        on('create', assert.fail);
+        await assert.rejects(duplicate(first), { message: when.includes('image') ? 'photoFail' : 'conflict' });
+        assert.deepEqual(calls.map(c => c.name), ['get']);
+    });
+}
+
+test('a lost binary copy response adopts its one new ID and retains the original for verification', async t => {
+    const { host, on, state, info } = setupInfo(t, { [first]: { notes: 'memo' } });
+    copyReader(t);
+    state.request = () => new Response('pixels', { headers: { 'Content-Type': 'application/octet-stream' } });
+    const target = 'offline.png', settings = host.powerUserSettings;
+    on('create', args => {
+        assert.ok(args.avatar.startsWith('data:image/png;base64,'));
+        settings.personas[target] = args.name;
+        settings.persona_descriptions[target] = structuredClone(settings.persona_descriptions[first]);
+        throw new Error('late error');
+    });
+    const receipt = {};
+    assert.equal(await duplicate(first, receipt), target);
+    assert.equal(receipt.created.id, target);
+    assert.equal(receipt.lateFailure, true);
+    assert.equal(await receipt.photo.text(), 'pixels');
+    assert.deepEqual(info()[target], { notes: 'memo' });
+});
+
+test('thumbnail fallback follows a specific native overwrite, stays bounded and detaches on shutdown', async t => {
+    const { EventEmitter, getEventListeners } = await import('node:events');
+    const { watchArtwork } = await import('../dist/main.js');
+    const { noteAvatarOverwrite } = await import('../dist/host.js');
+    const { host, requests } = setupInfo(t);
+    host.eventTypes.PERSONA_CREATED = 'create';
+    host.eventSource = new EventEmitter();
+    const id = 'native-overwrite.png', other = 'another.png';
+    host.powerUserSettings.personas[id] = 'One';
+    host.powerUserSettings.personas[other] = 'Two';
+    const form = new EventTarget(), file = new EventTarget(), target = { value: id };
+    form.querySelector = key => ({ '#avatar_upload_file': file, '#avatar_upload_overwrite': target })[key];
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    Object.defineProperty(globalThis, 'document', { configurable: true,
+        value: { querySelector: key => key === '#form_upload_avatar' ? form : null } });
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, 'document', previous);
+        else delete globalThis.document;
+    });
+    const stop = watchArtwork();
+    const reset = async () => {
+        form.dispatchEvent(new Event('reset'));
+        await new Promise(resolve => setImmediate(resolve));
+    };
+    const select = () => file.dispatchEvent(new Event('change'));
+    select();
+    await reset();
+    file.files = [{}];
+    await reset();
+    select();
+    target.value = other;
+    await reset();
+    assert.match(portrait(id, true), /^\/thumbnail\?/);
+    assert.match(portrait(other, true), /^\/thumbnail\?/);
+    target.value = id;
+    select();
+    await reset();
+    assert.equal(portrait(id, true), portrait(id));
+    const owner = host.powerUserSettings;
+    host.powerUserSettings = structuredClone(owner);
+    assert.match(portrait(id, true), /^\/thumbnail\?/);
+    host.powerUserSettings = owner;
+    assert.equal(portrait(id, true, host), portrait(id));
+    assert.match(portrait(other, true), /^\/thumbnail\?/);
+    for (let i = 0; i < 8; ++i) {
+        const next = 'replacement-' + i + '.png';
+        host.powerUserSettings.personas[next] = 'Test';
+        noteAvatarOverwrite(next);
+        assert.equal(portrait(next, true), portrait(next));
+    }
+    assert.match(portrait(id, true), /^\/thumbnail\?/);
+    stop();
+    assert.equal(getEventListeners(form, 'reset').length, 0);
+    assert.equal(getEventListeners(file, 'change').length, 0);
+    assert.equal(requests.length, 0);
 });

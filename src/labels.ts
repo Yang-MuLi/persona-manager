@@ -87,8 +87,10 @@ export class Translations {
     }
 
     readable(reason: unknown) {
-        return this.text(reason instanceof Error && Object.hasOwn(this.english, reason.message)
+        const message = this.text(reason instanceof Error && Object.hasOwn(this.english, reason.message)
             ? reason.message as Label : 'failed');
+        return reason instanceof Error && reason.cause === 'artCleanupPending'
+            ? message + ' ' + this.text('artCleanupPending') : message;
     }
 
     private async activate(choice: string, host: string, signal?: AbortSignal) {

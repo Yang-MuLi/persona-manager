@@ -885,6 +885,26 @@ test('consecutive immutable PNG references share one pixel check, never the prof
     assert.equal(changed.issues.length, 2);
 });
 
+for (const fallback of [true, false]) test('a truncated first response cannot poison a shared illustration, fallback=' + fallback, async t => {
+    const { run, state } = setup(t, { 'a.png': '甲', 'b.png': '乙' });
+    if (fallback) state.photos.set(avatar('a.png'), png());
+    const get = state.photos.get.bind(state.photos);
+    let first = true;
+    t.mock.method(state.photos, 'get', url => {
+        if (url !== full || !first) return get(url);
+        first = false;
+        return picture.subarray(0, -12);
+    });
+    const { blob, issues, count } = await run();
+    assert.equal(count, fallback ? 2 : 1);
+    assert.deepEqual(issues.map(row => row.name), ['甲']);
+    assert.deepEqual(state.calls, [full, avatar('a.png'), full]);
+    const second = (await read(blob)).at(-1).card;
+    assert.equal(second.profile.title, '二');
+    assert.deepEqual(second.backupFrame.crop, { x: 0, y: 1, size: 2 });
+    assert.ok(second.book);
+});
+
 test('a different size record never borrows the previous art verification', async t => {
     const { run, refs, state } = setup(t, { 'a.png': '甲', 'b.png': '乙' });
     refs['b.png'] = { ...art, width: 5 };
@@ -936,4 +956,15 @@ test('reused streamed PNGs also detach tiny cards from a large source Blob', asy
     const snapshots = bytes.mock.calls.filter(call => call.this.type === 'image/png' && call.this.size < 10000);
     assert.equal(snapshots.length, 2);
     assert.deepEqual((await read(result.blob)).map(x => x.card.profile.name), ['甲', '乙']);
+});
+
+test('a restore conflict skips just that persona and reports the reason', async t => {
+    const { host, run } = setup(t);
+    host.extensionSettings.personaManager.restoreReview = { 'a.png': true };
+    const result = await run();
+    assert.equal(result.count, 2);
+    assert.equal(result.total, 3);
+    const blocked = result.issues.find(entry => entry.index === 1);
+    assert.equal(blocked.code, 'backupSkipped');
+    assert.equal(blocked.reason.message, 'restoreConflict');
 });

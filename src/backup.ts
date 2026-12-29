@@ -1,7 +1,7 @@
 import { artwork, exportArt, readArtwork, sameArt } from './art.js';
 import { button, downloadFile, make } from './dom.js';
 import { api, getItem, linkedPreferences, list, loadPortrait, portrait, readBook, sameNameNumbers, sameProfile, type Item } from './host.js';
-import { pendingExtras } from './connections.js';
+import { guardRestore, isRestoreConflict, pendingExtras } from './connections.js';
 import { boundedRead, imageBatch } from './jobs.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
@@ -144,11 +144,14 @@ function cardWriter(digests: Map<string, string | null>) {
         let pending = world && !book ? readUntil(signal, first, s => readBook(world, s)).catch(() => undefined) : undefined;
         const encode = async (picture: Picture, include?: Book) => {
             const { image, spec } = picture;
+            const original = spec && !picture.warning ? art : undefined;
             const output = await batch.save({
                 kind: 'save', image, person: user, fullResolution: !!spec,
                 archive: spec ? { frame: spec.frame } : {}, ...(include && { book: include }),
                 ...(spec && { expectedSize: spec.expectedSize }),
-            }, signal, next?.format === 'png' && lastArt?.format === 'png' && next.key === lastArt.key && image === lastArt.image);
+            }, signal, original?.format === 'png' && next?.format === 'png' && next.key === original.key);
+            // 下载成功的图片也可能缺块。等后台实际校验并写出卡片后，才让下一张复用原图。
+            if (original && lastArt?.image !== image) lastArt = { key: original.key, format: original.format, image };
             return { output, picture, included: !!include };
         };
         const smaller: Picture[] = [];
@@ -168,9 +171,9 @@ function cardWriter(digests: Map<string, string | null>) {
                     let image: Blob;
                     if (!cover && lastArt?.key === art.key && lastArt.format === art.format) image = lastArt.image;
                     else {
+                        if (!cover) lastArt = undefined;
                         image = await readUntil(signal, cover ? start + 24000 : first, s => readArtwork(art, s, cover));
                         check(signal);
-                        if (!cover) lastArt = { key: art.key, format: art.format, image };
                     }
                     picture = { image, spec: exportArt(art, cover), ...(cover && { warning: 'backupReduced' }) };
                 }
@@ -224,12 +227,15 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
     if (items.length > 0xffff) throw new Error('archiveLimit');
     const host = api();
     // 保存取景数值的副本。即使宿主原地修改 crop，也不能把新图配上旧人设。
+    const conflicts = new Set<string>();
     const originals = new Map<string, ReturnType<typeof source>>();
     // 只有 A、B、A 这样的间隔引用可能重读。连续共用一本书时沿用最近一份，连摘要也不用算。
     const books = new Set<string>();
     const digests = new Map<string, string | null>();
     let previous = '';
     for (const { id, world } of items) {
+        guardRestore(host, id);
+        if (isRestoreConflict(host, id)) { conflicts.add(id); continue; }
         const art = source(id, host);
         originals.set(id, art && { ...art, crop: { ...art.crop } });
         if (!world || world === previous) continue;
@@ -278,6 +284,7 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
             });
             progress(index + 1, items.length, user.name);
             check(signal);
+            if (conflicts.has(id)) { report('backupSkipped', undefined, new Error('restoreConflict')); continue; }
             const control = new AbortController();
             const cancel = () => control.abort();
             signal.addEventListener('abort', cancel, { once: true });
@@ -317,7 +324,8 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
         // 所有异步读取结束后再复核本页字段，复查头像期间的编辑也要能拦住。
         const current = api();
         for (const item of items) {
-            if (item.invalid) continue;
+            if (item.invalid || conflicts.has(item.id)) continue;
+            if (isRestoreConflict(current, item.id)) throw new Error('backupChanged');
             const live = getItem(item.id, current);
             if (!live || live.invalid || live.world !== item.world || !sameProfile(item.user, live.user) ||
                 !sameArt(originals.get(item.id), source(item.id, current))) {

@@ -1,6 +1,7 @@
+import { confirmWrite } from './saves.js';
 import { normalizeBook, prepareNativeEntries, uniqueBook, type Book } from './lore.js';
-import { chatTarget, clearExtras, confirmSelection, connectedIds, connectionTarget, ensureDescription, matchesSelection, readAvatar,
-    reconcileOwners, unconfirmedSelection, verifyOwner } from './connections.js';
+import { chatTarget, clearExtras, confirmSelection, connectedIds, connectionTarget, ensureDescription, guardRestore, isRestoreConflict, matchesInjection, matchesSelection, noteMatchingRows, readAvatar,
+    reconcileOwners, selectedAvatar, unconfirmedSelection, verifyOwner } from './connections.js';
 import { cardExtras, imageLimit, placement, type Profile } from './profile.js';
 import { boundedRead, dataUrl } from './jobs.js';
 import type { Artwork } from './art.js';
@@ -10,18 +11,24 @@ type Details = { description?: string; title?: string; position?: number; depth?
     connections?: { type: 'character' | 'group'; id: string }[] };
 type CardInfo = Pick<Profile, 'notes' | 'tags'>;
 export type Unlinked = { token?: string; cardInfo?: CardInfo; illustration?: Artwork; favorite?: true;
-    restoreConflict?: true; restoreName?: string | null };
+    restoreConflict?: true; restoreName?: string | null; ownerName?: string };
 type Prefs = {
     language?: 'zh' | 'en' | 'auto'; favorites?: string[]; grid?: boolean; perPage?: number;
     illustrations?: Record<string, Artwork>;
     cardInfo?: Record<string, CardInfo>;
     owners?: Record<string, string>;
+    ownerNames?: Record<string, string>;
+    pendingRestore?: string[];
+    restoreReview?: Record<string, true | string>;
     unlinked?: Record<string, Unlinked[]>;
 };
 export type Lock = 'chat' | 'character' | 'default';
 type Context = {
     name1?: string;
-    accountStorage?: { getItem(name: string): string | null };
+    Popup?: { util?: { popups?: { type: number; result?: number | null }[] } };
+    POPUP_TYPE?: { CONFIRM: number };
+    POPUP_RESULT?: { AFFIRMATIVE: number };
+    accountStorage?: { getState?(): Record<string, string>; getItem(name: string): string | null; setItem(name: string, value: string): void };
     getRequestHeaders(): Record<string,string>;
     powerUserSettings: { personas: Record<string,string>; persona_descriptions: Record<string,Details>;
         persona_description?: string; persona_description_lorebook?: string; persona_description_position?: number;
@@ -101,33 +108,25 @@ function writableHost() {
     return host;
 }
 
-// 酒馆先返回人设 ID，再合并保存设置。只在提交时等它的成功通知，复用同一个防抖队列。
-// 超时只表示没等到确认，不能回滚头像或用另一个 ID 重建人设。
-export function confirmSettings(signal: AbortSignal, waiting: () => void) {
-    const ctx = api(), source = ctx.eventSource, updated = ctx.eventTypes?.SETTINGS_UPDATED;
-    if (!updated || !source?.on || !source.removeListener) return true;
-    if (signal.aborted) return false;
-    waiting();
-    return new Promise<boolean>(resolve => {
-        // 1.20.2 的 SETTINGS_UPDATED 不含请求编号。先于原生 1 秒防抖排队，
-        // 这段时间内收到的一定是上一次保存的通知，不能据此提前关窗。
-        let ready = false;
-        const gate = setTimeout(() => { ready = true; }, 1000);
-        const saved = () => { if (ready) finish(true); };
-        const stop = () => finish(false);
-        const timer = setTimeout(stop, 10000);
-        const finish = (ok: boolean) => {
-            clearTimeout(gate);
-            clearTimeout(timer);
-            source.removeListener(updated, saved);
-            signal.removeEventListener('abort', stop);
-            resolve(ok);
-        };
-        source.on(updated, saved);
-        signal.addEventListener('abort', stop, { once: true });
-        try { ctx.saveSettingsDebounced(); }
-        catch { stop(); }
-    });
+// 收到 HTTP 成功状态后酒馆替换 settings。读取宿主已加载的模块，保留 settings 和 user_avatar 的实时绑定。
+type Client = {
+    user_avatar?: string;
+    settings?: { accountStorage?: Record<string, string> };
+    setUserName?(name: string, options: { toastPersonaNameChange: boolean }): void;
+};
+let client: Client | undefined;
+async function loadClient(): Promise<Client> {
+    return client ??= await import('/script.js' as string);
+}
+
+export function personaModule() {
+    return import('/scripts/personas.js' as string);
+}
+
+export function confirmSettings(id: string, signal: AbortSignal, waiting: () => void) {
+    return confirmWrite(api(), id, signal, waiting, () => client
+        ? client.settings?.accountStorage
+        : loadClient().then(host => host.settings?.accountStorage));
 }
 
 export function remember(patch: Omit<Prefs, 'language'>, id?: string) {
@@ -172,10 +171,13 @@ export function sameProfile(a: Profile, b: Profile) {
     return sameNativeFields(a, b) && a.notes === b.notes && sameTags(a.tags, b.tags);
 }
 
+// 清空后设置里不再有这个字段。只记住当前描述对象上主动清空过的项，避免迟到的复制把它填回去。
+const clearedNotes = new WeakSet<Details>(), clearedTags = new WeakSet<Details>();
 function writeInfo(id: string, info: CardInfo) {
-    const refs = linkedPreferences(id).cardInfo;
+    const ctx = api(), refs = linkedPreferences(id, ctx).cardInfo;
+    const old = refs && Object.hasOwn(refs, id) ? refs[id] : undefined;
+    const details = ctx.powerUserSettings.persona_descriptions[id];
     if (info.notes || info.tags?.length) {
-        const old = refs && Object.hasOwn(refs, id) ? refs[id] : undefined;
         if (old?.notes === info.notes && sameTags(old?.tags, info.tags)) return;
         remember({ cardInfo: { ...refs, [id]: info } }, id);
     } else if (refs && Object.hasOwn(refs, id)) {
@@ -183,11 +185,21 @@ function writeInfo(id: string, info: CardInfo) {
         delete next[id];
         remember({ cardInfo: next }, id);
     }
+    if (!old || !details || typeof details !== 'object') return;
+    if (old.notes && !info.notes) clearedNotes.add(details);
+    if (old.tags?.length && !info.tags?.length) clearedTags.add(details);
 }
 
-export function syncCardInfo(id: string, from?: string) {
-    const { limited, ...info } = from && hasItem(from) ? readInfo(from, linkedPreferences(from).cardInfo) : {};
-    writeInfo(id, info);
+export function syncCardInfo(id: string, from: string) {
+    if (!hasItem(from)) return;
+    const { limited, ...info } = readInfo(from, linkedPreferences(from).cardInfo);
+    const details = api().powerUserSettings.persona_descriptions[id];
+    if (details && clearedNotes.has(details)) delete info.notes;
+    if (details && clearedTags.has(details)) delete info.tags;
+    if (!info.notes && !info.tags?.length) return;
+    const refs = linkedPreferences(id).cardInfo;
+    const own = refs && Object.hasOwn(refs, id) ? refs[id] : undefined;
+    writeInfo(id, { ...info, ...own });
 }
 
 export type Item = { id: string; user: Profile; world: string; invalid?: true };
@@ -297,9 +309,22 @@ export function list(): Item[] {
 export function fileSegment(id: string) {
     return encodeURIComponent(id.replaceAll('%', '%25'));
 }
-export function portrait(id: string, small = false): string {
+// 宿主可在同名换图后才写完旧缩图，加查询串也会读到磁盘上的旧文件。
+// 只给本页最近覆写的少量头像改用原图，不留图像数据，不刷新整册。
+const recentOverwrites = new WeakMap<Context['powerUserSettings'], Set<string>>();
+export function noteAvatarOverwrite(id: string, owner = api().powerUserSettings) {
+    if (!validAvatar(id) || !Object.hasOwn(owner.personas, id)) return;
+    const recent = recentOverwrites.get(owner) ?? new Set<string>();
+    recent.delete(id);
+    recent.add(id);
+    if (recent.size > 8) recent.delete(recent.values().next().value!);
+    recentOverwrites.set(owner, recent);
+}
+export function portrait(id: string, small = false, context?: Context): string {
     if (!validAvatar(id)) return '/img/user-default.png';
-    return small ? '/thumbnail?type=persona&file=' + encodeURIComponent(id) : '/User%20Avatars/' + fileSegment(id);
+    const owner = small && (context ?? globalThis.window?.SillyTavern?.getContext())?.powerUserSettings;
+    return small && (!owner || !recentOverwrites.get(owner)?.has(id))
+        ? '/thumbnail?type=persona&file=' + encodeURIComponent(id) : '/User%20Avatars/' + fileSegment(id);
 }
 type ImageHeaders = (headers: Headers) => void;
 export async function loadPortrait(id: string, signal: AbortSignal, onHeaders?: ImageHeaders): Promise<Blob> {
@@ -312,7 +337,8 @@ export async function fetchImage(path: string, signal: AbortSignal, error: 'badP
     const length = Number(r.headers.get('content-length'));
     if (!r.ok || length > imageLimit) {
         void r.body?.cancel().catch(() => {});
-        throw new Error(!r.ok ? error : 'tooLarge');
+        if (!r.ok) throw new Error(error, { cause: r.status });
+        throw new Error('tooLarge');
     }
     if (!r.body) throw new Error(error);
     onHeaders?.(r.headers);
@@ -331,8 +357,20 @@ export async function fetchImage(path: string, signal: AbortSignal, error: 'badP
 
 // 参数以普通值传递，描述中的管道、宏和换行不会被当成一串 STscript 运行。
 async function invoke(name: 'get' | 'set' | 'update' | 'create' | 'delete' | 'duplicate' | 'lock', args: Record<string,string>, value = '') {
-    const command = api().SlashCommandParser?.commands?.['persona-' + name];
+    const ctx = api(), command = ctx.SlashCommandParser?.commands?.['persona-' + name];
     if (!command) throw new Error('hostVersion');
+    // 酒馆先换 user_avatar，再等待开场白重绘和 PERSONA_CHANGED。发命令前同步读实时 ID，
+    // 从这里到原生命令定位目标之间不能再 await，包括会立即打开确认框的删除命令。
+    const target = name === 'set' ? value : name === 'get' ? undefined : args.persona;
+    if (target) {
+        const settings = ctx.powerUserSettings, active = client?.user_avatar ?? selectedAvatar(settings);
+        if (!Object.hasOwn(settings.personas, target)) throw new Error('missing');
+        if ((active && collidesWithName(target, active)) ||
+            (client?.user_avatar === undefined && ctx.name1 && sameLookup(ctx.name1, target) &&
+                Object.keys(settings.personas).some(key => key !== target && settings.personas[key] === ctx.name1))) {
+            throw new Error('avatarCollision');
+        }
+    }
     return command.callback(args, value);
 }
 export async function current() {
@@ -342,26 +380,64 @@ export async function current() {
     return matchesSelection(id, ctx.powerUserSettings) ? id : '';
 }
 
-// 原生「角色转人设」覆盖同名的当前人设时只同步正文。沿用宿主刚写入的描述记录，
-// 让它随后重绘面板和保存设置时一起使用新的世界书和注入位置。
-export async function refreshConverted(id: string) {
-    if (await current() !== id) return;
-    const ctx = api(), prefs = ctx.powerUserSettings, next = prefs.persona_descriptions[id];
-    if (!next || prefs.persona_description !== next.description || next.position !== 0 || next.lorebook !== '' ||
-        typeof next.depth !== 'number' || typeof next.role !== 'number') return;
-    prefs.persona_description_lorebook = next.lorebook;
-    prefs.persona_description_position = next.position;
-    prefs.persona_description_depth = next.depth;
-    prefs.persona_description_role = next.role;
+// 1.20.2 对同一头像直接返回，不会重新读取刚恢复的描述。只修复使用中的缓存，
+// 不把正文再写进卡片，也不发虚假的改名事件。旧版位置 1 在原生重绘时按位置 0 使用。
+function applySelection(ctx: Context, item: Item, redraw?: () => void) {
+    const { id, user, world } = item, settings = ctx.powerUserSettings;
+    const nameChanged = ctx.name1 !== undefined && ctx.name1 !== user.name;
+    if (nameChanged) {
+        if (client?.user_avatar !== id || !client.setUserName) throw new Error('hostVersion');
+        client.setUserName(user.name, { toastPersonaNameChange: false });
+        if (api().name1 !== user.name) throw new Error('switchFail');
+    }
+    if (!matchesInjection(settings, id)) {
+        settings.persona_description = user.body;
+        settings.persona_description_lorebook = world;
+        settings.persona_description_position = user.position === 1 ? 0 : user.position;
+        settings.persona_description_depth = user.depth;
+        settings.persona_description_role = user.role;
+        // setUserName 自带防抖保存，覆盖转换也由原版负责保存。
+        if (redraw && !nameChanged) ctx.saveSettingsDebounced();
+    }
+    // 重绘也可能单独中断，重试时即使内存已更新仍要补做。
+    redraw?.();
+    if (!matchesInjection(settings, id) || replaced(item) || settings.personas[id] !== user.name ||
+        (client?.user_avatar !== undefined && client.user_avatar !== id) ||
+        (ctx.name1 !== undefined && api().name1 !== user.name)) throw new Error('switchFail');
 }
+
+// 角色覆盖转换会换掉描述对象。原版只同步正文，等待创建事件结束后才重绘面板。
+export async function refreshConverted(id: string) {
+    const before = api(), settings = before.powerUserSettings, next = settings.persona_descriptions[id];
+    if (!next || settings.persona_description !== next.description || next.position !== 0 || next.lorebook !== '' ||
+        typeof next.depth !== 'number' || typeof next.role !== 'number') return;
+    if (!client && before.accountStorage) await loadClient().catch(() => undefined);
+    if (await readAvatar(before) !== id) return;
+    const ctx = api(), active = client?.user_avatar ?? selectedAvatar(settings);
+    if ((active && active !== id) || (unconfirmedSelection.has(settings) && client?.user_avatar !== id) ||
+        ctx.powerUserSettings !== settings || !hasItem(id) || settings.persona_descriptions[id] !== next ||
+        settings.persona_description !== next.description || ctx.name1 !== before.name1) return;
+    try {
+        applySelection(ctx, readItem(id, settings));
+        confirmSelection(settings, id);
+    } catch (error) {
+        unconfirmedSelection.add(settings);
+        throw error;
+    }
+}
+
+// 与 1.20.2 的 findPersona 保持一致。localeCompare 的结果会随浏览器语言改变。
+const lookupKey = (name: string) => name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+const sameLookup = (a: string, b: string) => a === b || lookupKey(a) === lookupKey(b);
 
 export function collidesWithName(id: string | undefined, active: string) {
     const name = api().powerUserSettings.personas[active];
-    return !!id && id !== active && typeof name === 'string' && name.localeCompare(id, undefined, { sensitivity: 'base' }) === 0;
+    return !!id && id !== active && typeof name === 'string' && sameLookup(name, id);
 }
 
 async function verifyTarget(id: string) {
     if (!hasItem(id)) throw new Error('missing');
+    if (!client && api().accountStorage) await loadClient().catch(() => undefined);
     const resolved = await invoke('get', { persona: id, field: 'avatar', return: 'pipe' });
     if (resolved === id) return;
     throw new Error(collidesWithName(id, resolved) ? 'avatarCollision' : 'missing');
@@ -372,9 +448,30 @@ export async function activate(id: string, stillCurrent?: () => boolean) {
     if (stillCurrent && !stillCurrent()) throw new Error('staleAction');
     const before = api(), target = chatTarget(before), metadata = before.chatMetadata, oldLock = metadata?.persona;
     const openingGroup = !!before.groupId && before.powerUserSettings.persona_auto_lock && !metadata?.tainted;
+    // 原生切换会为尚无描述的人设写入默认值。
+    guardRestore(before, id);
+    const settings = before.powerUserSettings;
+    const pending = unconfirmedSelection.has(settings) ||
+        (selectedAvatar(settings) === id && !matchesSelection(id, settings));
+    if (pending && (before.accountStorage || selectedAvatar(settings) === id) && client?.user_avatar === undefined) {
+        throw new Error('hostVersion');
+    }
+    const retry = pending && client?.user_avatar === id ? readItem(id, settings) : undefined;
     await invoke('set', { mode: 'lookup' }, id);
-    if (await readAvatar() !== id || !hasItem(id)) throw new Error('switchFail');
-    confirmSelection(before.powerUserSettings, id);
+    if (await readAvatar() !== id || !hasItem(id) ||
+        (client?.user_avatar !== undefined && client.user_avatar !== id)) throw new Error('switchFail');
+    if (retry) {
+        const personas: { setPersonaDescription?: () => void } = await personaModule();
+        const live = api();
+        if (!personas.setPersonaDescription || live.name1 === undefined) throw new Error('hostVersion');
+        if (live.powerUserSettings !== settings || client?.user_avatar !== id || replaced(retry) ||
+            !hasItem(id) || (stillCurrent && !stillCurrent())) throw new Error('staleAction');
+        const item = readItem(id, settings);
+        if (!sameNativeFields(retry.user, item.user) || retry.world !== item.world) throw new Error('staleAction');
+        if (!canActivate(item)) throw new Error('invalidProfile');
+        applySelection(live, item, personas.setPersonaDescription);
+    }
+    confirmSelection(settings, id);
     const after = api();
     if (!target || chatTarget(after) !== target || oldLock === id) return;
     if (after.chatMetadata?.persona === id) await after.saveMetadata?.();
@@ -398,16 +495,20 @@ function onlyAddedId(personas: Record<string,string>, prior: Set<string>) {
 export type CopyReceipt = SaveReceipt & { photo?: Blob };
 export async function duplicate(id: string, receipt: CopyReceipt = {}) {
     await verifyTarget(id);
+    guardRestore(api(), id);
+    if (isRestoreConflict(api(), id)) throw new Error('restoreConflict');
     const item = getItem(id);
     if (!item) throw new Error('missing');
-    // 原版复制把文件名直接拼进 URL，井号后会被当成片段。只在这类文件上改用二进制副本。
-    if (/[#?%]/.test(id)) {
+    // 原版复制直接拼 URL 并使用默认缓存。能无损新建时统一读原头像，随后由卡册核对副本。
+    // 旧宿主及无法经 create 原样保存的旧资料沿用原生复制。特殊文件名不能交给原版拼 URL。
+    const canCreate = typeof FileReader === 'function' && api().SlashCommandParser?.commands?.['persona-create'];
+    if (/[#?%]/.test(id) || (canCreate && !item.invalid && item.user.name === item.user.name.trim())) {
         if (item.invalid) throw new Error('invalidProfile');
         const photo = await loadPortrait(id, AbortSignal.timeout(30000));
-        const latest = getItem(id);
-        if (!latest || replaced(item) || !sameProfile(latest.user, item.user) || latest.world !== item.world) throw new Error('conflict');
-        receipt.photo = photo;
-        return storePerson(null, item.user, item.world, photo, undefined, receipt);
+        if (!photo.size) throw new Error('photoFail');
+        // 酒馆头像接口重编码为 PNG，部分代理省略 Content-Type。避免原版把 data: 当本地文件名。
+        receipt.photo = photo.type.startsWith('image/') ? photo : photo.slice(0, photo.size, 'image/png');
+        return storePerson(null, item.user, item.world, receipt.photo, item, receipt);
     }
     const host = api().powerUserSettings;
     const prior = new Set(Object.keys(host.personas));
@@ -427,6 +528,8 @@ export async function duplicate(id: string, receipt: CopyReceipt = {}) {
     }
     if (!copy || prior.has(copy) || !hasItem(copy)) throw new Error('saveFail');
     if (replaced(item) || (created && created.id === copy && replaced(created))) throw new Error('conflict');
+    // 上传中断时可能没有创建通知。照样只清掉同 ID 前任留下的资料。
+    clearExtras(api(), copy, 'copy');
     syncCardInfo(copy, id);
     if (receipt.lateFailure) {
         // 原版在头像上传后才保存。中断时先保存副本及附注，再沿用头像核验和补传流程。
@@ -441,21 +544,34 @@ export async function remove(id: string) {
     await verifyTarget(id);
     // 保留酒馆自己的二次确认，取消时不删除也不重绘编辑状态。
     // 删除命令返回成功时，原版也可能没有找到下一张头像。先等真实切换事件，取消则还原。
-    const selected = await current(), settings = api().powerUserSettings;
+    const selected = await current(), ctx = api(), settings = ctx.powerUserSettings;
+    guardRestore(ctx, id, 'delete');
+    const original = settings.persona_descriptions[id];
     if (selected === id) unconfirmedSelection.add(settings);
-    let result: string;
-    try { result = await invoke('delete', { persona: id, silent: 'false' }); }
-    catch (error) {
+    let result: string, confirmed = false;
+    try {
+        // 原版取消与拒绝删除都返回 false。只认这条命令同步打开的确认框，
+        // 不接管弹窗，也不读取其他操作最近一次的确认结果。
+        const dialogs = ctx.Popup?.util?.popups, index = dialogs?.length ?? 0;
+        const operation = invoke('delete', { persona: id, silent: 'false' });
+        const prompt = dialogs?.[index];
+        result = await operation;
+        confirmed = !!prompt && prompt.type === ctx.POPUP_TYPE?.CONFIRM &&
+            typeof prompt.result === 'number' && prompt.result === ctx.POPUP_RESULT?.AFFIRMATIVE;
+    } catch (error) {
         if (hasItem(id)) throw error;
         result = 'true';
     } finally {
-        if (selected === id && Object.hasOwn(settings.personas, id)) unconfirmedSelection.delete(settings);
+        if (selected === id && Object.hasOwn(settings.personas, id) && settings.persona_descriptions[id] === original) {
+            unconfirmedSelection.delete(settings);
+        }
     }
     if (result !== 'true' || hasItem(id)) {
         // 原生命令取消和头像不存在都返回 false。只对仍在册的记录复查，不代替用户删除设置。
         if (result === 'false' && hasItem(id) && validAvatar(id)) {
             if (await avatarExists(id).catch(() => undefined) === false) throw new Error('missingAvatar');
         }
+        if (confirmed && hasItem(id)) throw new Error('deleteFailed');
         return false;
     }
     clearExtras(api(), id);
@@ -509,8 +625,9 @@ export function links(id: string, ctx = api(), details = true) {
         contacts, names: contacts.map(c => c.name),
     };
 }
-export async function toggleLock(id: string, type: Lock, menu?: ReturnType<typeof links>) {
+export async function toggleLock(id: string, type: Lock, menu?: ReturnType<typeof links>, stillCurrent?: () => boolean) {
     if (await current() !== id) throw new Error('missing');
+    if (stillCurrent && !stillCurrent()) throw new Error('staleAction');
     const ctx = api();
     if (!matchesSelection(id, ctx.powerUserSettings)) throw new Error('missing');
     const state = links(id, ctx, false);
@@ -696,6 +813,34 @@ function fields(profile: Profile, world: string): Record<string, string> {
     };
 }
 
+// 原生记录也可能被原地修改。上次未确认的字段在重试时仍算本地编辑，
+// 即使它们的值和已进入酒馆内存的新基线相同。不同字段可以并行编辑。
+export function submittedEdits(base: Item | undefined, user: Profile, world: string, info: CardInfo, previous?: ReadonlySet<string>) {
+    const keys = new Set(previous);
+    const before = base && fields(base.user, base.world), desired = fields(user, world);
+    for (const key of Object.keys(desired)) if (desired[key] !== before?.[key]) keys.add(key);
+    if (keys.has('name')) desired.name = user.name.trim();
+    if (info.notes !== base?.user.notes) keys.add('notes');
+    if (!sameTags(info.tags, base?.user.tags)) keys.add('tags');
+    const matches = (item: Item, use = false) => {
+        const actual = fields(item.user, item.world);
+        // 合并时保留别处的独立编辑。切换前还要核对会进入提示词的资料，称号、标签和注释除外。
+        if (use && Object.keys(desired).some(key => key !== 'title' && actual[key] !== desired[key])) return false;
+        for (const key of keys) {
+            if (key === 'notes') { if (info.notes !== item.user.notes) return false; }
+            else if (key === 'tags') { if (!sameTags(info.tags, item.user.tags)) return false; }
+            else if (desired[key] !== actual[key]) return false;
+        }
+        return true;
+    };
+    return { keys, matches };
+}
+
+function matchesInfo(item: Item, base: CardInfo, draft: CardInfo) {
+    return (base.notes === draft.notes || item.user.notes === draft.notes) &&
+        (sameTags(base.tags, draft.tags) || sameTags(item.user.tags, draft.tags));
+}
+
 export type SaveReceipt = { id?: string; lateFailure?: boolean; renamed?: Item; created?: Item };
 
 // 新建时所有原生字段都会提交。未填写的扩展字段则留给同页的其他写入者。
@@ -712,6 +857,35 @@ export async function avatarExists(id: string) {
     if (result.status === 404) return false;
     if (!result.ok) throw new Error('avatarPending');
     return true;
+}
+
+// 组合编辑要先等改名回调，再核对同字段冲突。两段命令都在实际更新之后才去刷新列表。
+// 用核对通过的 PERSONA_UPDATED 继续下一步，避免慢列表拆散一次保存。无通知时仍等命令结果。
+function editSignal(receipt: SaveReceipt) {
+    let applied!: (id: string) => void;
+    const committed = new Promise<string>(resolve => { applied = resolve; });
+    return {
+        applied,
+        wait(operation: Promise<string>) {
+            // 写入通知早于列表刷新。刷新在等待保存时失败，仍要保留原有提示。
+            operation.catch(() => { receipt.lateFailure = true; });
+            return Promise.race([operation, committed]);
+        },
+    };
+}
+
+async function renameForEdit(host: Context, id: string, name: string, details: Details, receipt: SaveReceipt) {
+    const event = host.eventTypes?.PERSONA_UPDATED, source = host.eventSource;
+    const rename = () => invoke('update', { persona: id, name });
+    if (!event || !source?.on || !source.removeListener) return rename();
+    const signal = editSignal(receipt);
+    const onUpdate = (target?: string) => {
+        const state = host.powerUserSettings;
+        if (target === id && state.personas[id] === name && state.persona_descriptions[id] === details) signal.applied(id);
+    };
+    source.on(event, onUpdate);
+    try { return await signal.wait(rename()); }
+    finally { source.removeListener(event, onUpdate); }
 }
 
 export async function storePerson(id: string | null, profile: Profile, world: string, photo: Blob | null, original?: Item,
@@ -737,6 +911,15 @@ export async function storePerson(id: string | null, profile: Profile, world: st
         // 原生命令优先按当前姓名匹配。等书的期间一旦切换身份，头像 ID 可能指向另一张卡。
         if (id) await verifyTarget(id);
     }
+    // 复制时 original 是来源。读图和 FileReader 编码都要等待，最后一次核对须紧靠新建命令。
+    if (!id && original) {
+        guardRestore(host, original.id);
+        if (isRestoreConflict(host, original.id)) throw new Error('restoreConflict');
+        const live = getItem(original.id);
+        if (!live || live.invalid || replaced(original) || !sameProfile(live.user, original.user) || live.world !== original.world) {
+            throw new Error('conflict');
+        }
+    }
     if (id) {
         const readFields = () => {
             if (original && replaced(original)) throw new Error('conflict');
@@ -756,14 +939,16 @@ export async function storePerson(id: string | null, profile: Profile, world: st
             if (initial[key] === (key === 'name' ? profile.name : args[key])) delete args[key];
             else intended[key] = args[key]!;
         }
+        const edits = Object.entries(intended);
         const reconcile = (now: Record<string, string>) => {
-            for (const [key, value] of Object.entries(intended)) {
+            for (const [key, value] of edits) {
                 if (now[key] === value) delete args[key];
                 else if (now[key] !== initial[key] || now[key] !== current[key]) throw new Error('conflict');
             }
             return mergeInfo(id, base, draft, start);
         };
         let info = reconcile(current);
+        if (edits.some(([key]) => args[key] !== undefined)) noteMatchingRows(host, id);
         // 1.20.1 在改名和写其他字段之间等待扩展回调。只在组合编辑时拆开，
         // 回调完成后再合并，避免把刚写入的同一字段覆盖掉。
         if (args.name && host.eventTypes?.PERSONA_RENAMED &&
@@ -772,7 +957,7 @@ export async function storePerson(id: string | null, profile: Profile, world: st
             const details = ensureDescription(host, id);
             if (original) ownersAtRead.set(original, details);
             try {
-                if (await invoke('update', { persona: id, name }) !== id) throw new Error('saveFail');
+                if (await renameForEdit(host, id, name, details, receipt) !== id) throw new Error('saveFail');
             } finally {
                 // 酒馆先改名再刷新头像列表，刷新断线时也可能已经写入。只推进同一记录的姓名基线。
                 const live = api().powerUserSettings;
@@ -814,8 +999,7 @@ export async function storePerson(id: string | null, profile: Profile, world: st
         const item = getItem(target);
         if (!item) return false;
         // 事件之后仍可能有另一位写者。只复查本地确实改过的字段，保留独立的修改。
-        if (id && committed && ((base.notes !== draft.notes && item.user.notes !== draft.notes) ||
-            (!sameTags(base.tags, draft.tags) && !sameTags(item.user.tags, draft.tags)))) return false;
+        if (id && committed && !matchesInfo(item, base, draft)) return false;
         if (!id && committed) return matchesCreation(item, profile, world);
         const actual = fields(item.user, item.world);
         const expected = id ? intended : args;
@@ -825,6 +1009,8 @@ export async function storePerson(id: string | null, profile: Profile, world: st
         const info = mergeInfo(target, base, draft, start);
         if (info) writeInfo(target, info);
     };
+    // 改名后的第二段也要与切换身份合并保存。上传头像仍等命令完成，同卡通知不能证明图片已上传。
+    const signal = id && receipt.renamed && !photo && changed ? editSignal(receipt) : undefined;
     // 酒馆在更新事件前已排队保存，随后还会等待头像列表。趁同一轮防抖写入附注，避免旧请求晚到。
     const onWrite = (event: unknown) => {
         const data = event as { avatarId?: unknown; duplicatedFromAvatarId?: unknown; name?: unknown; description?: unknown; title?: unknown } | undefined;
@@ -836,6 +1022,7 @@ export async function storePerson(id: string | null, profile: Profile, world: st
         observed = target;
         if (!id) created ??= getItem(target);
         try { apply(target); } catch (error) { syncError = error; }
+        signal?.applied(target);
     };
     const events = changed && typeof host.eventSource?.on === 'function' &&
         typeof host.eventSource.removeListener === 'function' ? host.eventSource : undefined;
@@ -850,7 +1037,7 @@ export async function storePerson(id: string | null, profile: Profile, world: st
                 if (matchesWrite(added)) synchronous = added;
             }
         }
-        saved = await operation;
+        saved = await (signal?.wait(operation) ?? operation);
     } catch (error) {
         const target = observed || synchronous || (created?.id === announced ? announced : '');
         // 同字段冲突时保留原本的基线与草稿。只有附注也已提交，才进入头像重试流程。

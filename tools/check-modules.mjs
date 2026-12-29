@@ -39,7 +39,11 @@ while (pending.length) {
         if (ts.isImportDeclaration(node)) follow(node.moduleSpecifier);
         if (ts.isExportDeclaration(node) && node.moduleSpecifier) follow(node.moduleSpecifier);
         if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-            follow(node.arguments[0]);
+            const spec = node.arguments[0];
+            // 仅 host 可读取酒馆入口和原生人设面板，其他动态依赖仍须在安装包内。
+            const core = path === 'dist/host.js' && node.arguments.length === 1 &&
+                spec && ts.isStringLiteral(spec) && (spec.text === '/script.js' || spec.text === '/scripts/personas.js');
+            if (!core) follow(spec);
         }
         if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'URL'
             && node.arguments?.[1]?.getText(source) === 'import.meta.url') {

@@ -41,18 +41,26 @@ const recursion = (x: unknown) => bool(x) ?? nonnegative(x);
 // /setentryfield 对原值为 null 的选项直接保存字符串。角色仍只允许整数。
 const role = integer(2);
 const commandRole = (x: unknown) => role(typeof x === 'string' && /^\+?\d{1,16}(?:\.0+)?$/.test(x.trim()) ? Number(x) : x);
-// 扫描深度和计时保留原数值。提前取整会改变聊天切片、递归匹配或到期轮次。
+// 扫描深度和计时按数值生效，命令写入的 "1e1" 也会扫描 10 条。保留小数，避免改变切片和到期轮次。
+const commandDecimal = /^\+?(?:\d{1,16}(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 function commandNumber(x: unknown) {
-    if (typeof x === 'string' && /^\+?(?:\d{1,16}(?:\.\d*)?|\.\d+)$/.test(x.trim())) x = Number(x);
+    if (typeof x === 'string' && commandDecimal.test(x.trim())) x = Number(x);
     return nonnegative(x);
+}
+// 1.20.2 的 WorldInfoBuffer.get 用数值比较和 slice 读取命令字符串。
+// 负数和 -0 都会在读消息前退出，丢掉它们会让词条意外继承全局深度。
+function scanDepth(x: unknown) {
+    if (typeof x !== 'string' || !x.trim()) return nonnegative(x);
+    const depth = Number(x);
+    return Math.abs(depth) <= Number.MAX_SAFE_INTEGER ? Math.max(0, depth) : undefined;
 }
 // 酒馆先按真值登记黏性和冷却，再按数字计算到期轮次。命令写的 "0" 会登记，数值框写的 0 不会。
 function timedEffect(x: unknown) {
     const value = commandNumber(x);
     return value === 0 && typeof x === 'string' ? '0' : value;
 }
-// 1.20.1 的扫描器与下拉框都按真值判断，字符串 "false" 也会开启。布尔 false 仍然关闭。
-const commandFlag = (x: unknown) => typeof x === 'string' && /^(true|false|on|off|0|1)$/i.test(x.trim()) ? true : bool(x);
+// 扫描器与下拉框都按真值判断，命令写入的 "no" 和 "null" 也会开启。布尔 false 仍然关闭。
+const commandFlag = (x: unknown) => typeof x === 'string' && /^(true|false|on|off|yes|no|null|0|1)$/i.test(x.trim()) ? true : bool(x);
 // Risu 导入器把 activationPercent 同时写进概率值与开关，0 表示跳过抽样。
 const probabilityFlag = (x: unknown) => typeof x === 'number' && x >= 0 && x <= 100 ? x !== 0 : bool(x);
 
@@ -60,7 +68,7 @@ const probabilityFlag = (x: unknown) => typeof x === 'number' && x >= 0 && x <= 
 const fields = {
     position: ['position', integer(7), null], depth: ['depth', nonnegative, 4], role: ['role', commandRole, 0],
     probability: ['probability', bounded(100), 100], useProbability: ['useProbability', probabilityFlag, true],
-    scan_depth: ['scanDepth', commandNumber, null], match_whole_words: ['matchWholeWords', commandFlag, null],
+    scan_depth: ['scanDepth', scanDepth, null], match_whole_words: ['matchWholeWords', commandFlag, null],
     case_sensitive: ['caseSensitive', commandFlag, null], exclude_recursion: ['excludeRecursion', bool, false],
     prevent_recursion: ['preventRecursion', bool, false], delay_until_recursion: ['delayUntilRecursion', recursion, false],
     display_index: ['displayIndex', integer(), null], selectiveLogic: ['selectiveLogic', integer(3), 0],

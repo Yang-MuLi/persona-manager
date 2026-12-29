@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chatLoading, checkRestore, connectedIds, connectionConflicts, pendingExtras, reconcileOwners, recoverExtras, stillSameChat, unconfirmedSelection, watchConnections } from '../dist/connections.js';
-import { activate, current, favoriteIds, forgetFavorite, getItem, remember, syncCardInfo, toggleLock } from '../dist/host.js';
+import { chatLoading, checkRestore, connectedIds, connectionConflicts, guardRestore, isRestoreConflict, pendingExtras, reconcileOwners, recoverExtras, reviewRestore, stillSameChat, unconfirmedSelection, watchConnections } from '../dist/connections.js';
+import { activate, current, duplicate, favoriteIds, forgetFavorite, getItem, remember, remove, storePerson, syncCardInfo, toggleLock } from '../dist/host.js';
+import { watchArtwork } from '../dist/main.js';
 import { artwork, linkArtwork } from '../dist/art.js';
 import { setImmediate as tick } from 'node:timers/promises';
 import { actions, editorTools } from '../dist/management.js';
@@ -63,8 +64,8 @@ test('converted and ordinary filenames preserve legacy data and detach it intact
     assert.equal(prefs.owners[id], token);
     host.persona_descriptions[id] = { description: 'new persona' };
     reconcileOwners(ctx);
-    assert.deepEqual(prefs, { favorites: [plain], owners: { [plain]: other }, cardInfo: {}, illustrations: {},
-        unlinked: { [id]: [{ token, favorite: true, cardInfo: { notes: 'old' }, illustration: { key: 'old' } }] } });
+    assert.deepEqual(prefs, { favorites: [plain], owners: { [plain]: other }, ownerNames: { [plain]: 'N' }, cardInfo: {}, illustrations: {},
+        unlinked: { [id]: [{ token, ownerName: 'N', favorite: true, cardInfo: { notes: 'old' }, illustration: { key: 'old' } }] } });
 });
 
 const stock = 'user-default.png';
@@ -216,9 +217,10 @@ test('partial native restores quarantine only the matching old marker with a con
     const same = { token: 'ok', cardInfo: { notes: 'same' } };
     const unrelated = { token: 'unrelated', cardInfo: { notes: 'other' } };
     const prefs = { unlinked: { [stock]: [unrelated, conflict], [reusable]: [same] } };
-    const unreadable = { text: assert.fail };
+    const irrelevant = new Blob([JSON.stringify({ personas: {}, persona_descriptions: {} })]);
     host.extensionSettings = { personaManager: { unlinked: { [stock]: [{ cardInfo: privateInfo }] } } };
-    await checkRestore(host, unreadable);
+    await checkRestore(host, irrelevant);
+    assert.deepEqual(pendingExtras(host), [{ id: stock, entry: { cardInfo: privateInfo } }]);
     host.extensionSettings = { personaManager: prefs };
     personas[stock] = 'Day';
     personas[reusable] = 'Matching';
@@ -246,7 +248,7 @@ test('partial native restores quarantine only the matching old marker with a con
     assert.equal(getItem(stock).user.notes, undefined);
     assert.deepEqual(rows[stock], incoming.persona_descriptions[stock]);
     assert.equal(personas[stock], 'Day');
-    await checkRestore(host, unreadable);
+    await checkRestore(host, irrelevant);
     host.extensionSettings.personaManager = structuredClone(prefs);
     reconcileOwners(host);
     assert.equal(getItem(stock).user.notes, undefined);
@@ -359,7 +361,7 @@ const settings = () => ({
     persona_allow_multi_connections: false,
 });
 
-function setup(t, nativeLoader) {
+function setup(t, nativeLoader, warnMultiple, warnStale) {
     const listeners = new Map();
     const eventSource = {
         on(event, action) {
@@ -377,7 +379,8 @@ function setup(t, nativeLoader) {
     };
     const host = {
         eventTypes: { CHARACTER_RENAMED: 'rename', CHAT_CHANGED: 'chat', PERSONA_CHANGED: 'persona', PERSONA_DELETED: 'delete',
-            PERSONA_LOCK_CHANGED: 'lock', PERSONA_SELECTION_REQUESTED: 'choose' },
+            PERSONA_LOCK_CHANGED: 'lock', PERSONA_SELECTION_REQUESTED: 'choose', PERSONA_UPDATED: 'edit',
+            PERSONA_RENAMED: 'renamed', SETTINGS_UPDATED: 'saved' },
         eventSource, powerUserSettings: settings(),
         characters: [{ avatar: '塔.png' }, { avatar: '海.png' }],
         groups: [{ id: 'garden' }], characterId: 0, groupId: null, chatMetadata: { persona: A },
@@ -403,7 +406,7 @@ function setup(t, nativeLoader) {
         eventSource.on('chat', nativeLoader);
         eventSource.makeFirst = (event, action) => listeners.set(event, new Set([action, ...listeners.get(event)]));
     }
-    const stop = watchConnections();
+    const stop = watchConnections(warnMultiple, warnStale);
     t.after(() => {
         stop();
         if (previous === undefined) delete globalThis.window;
@@ -418,6 +421,401 @@ function setup(t, nativeLoader) {
     };
     return { host, state, go, stop, listeners, emit: eventSource.emit };
 }
+
+const nativeBackup = (id, name, row) => new Blob([JSON.stringify({
+    personas: { [id]: name }, persona_descriptions: row ? { [id]: row } : {},
+})]);
+
+function restoreInput(t) {
+    const input = Object.assign(new EventTarget(), { files: [] });
+    const previous = globalThis.document;
+    globalThis.document = { querySelector: selector => selector === '#personas_restore_input' ? input : null };
+    t.after(() => { if (previous) globalThis.document = previous; else delete globalThis.document; });
+    return input;
+}
+
+test('a quicker second restore, picker cancellation and a reload cannot occupy a missing description', async t => {
+    const { host, emit, state, stop } = setup(t);
+    const input = restoreInput(t), id = 'pending.png';
+    host.extensionSettings = {};
+    const settings = host.powerUserSettings;
+    const row = { description: 'Original', title: 'First', depth: 8 };
+    const source = nativeBackup(id, 'River', row);
+    input.files = [source];
+    const stopArt = watchArtwork();
+    t.after(stopArt);
+    input.dispatchEvent(new Event('change'));
+    await tick();
+    assert.equal(input.dispatchEvent(new Event('click', { cancelable: true })), false);
+    settings.personas[id] = 'River';
+    input.files = [nativeBackup(A, '甲', {})];
+    input.dispatchEvent(new Event('change'));
+    input.files = [];
+    input.dispatchEvent(new Event('cancel'));
+    input.dispatchEvent(new Event('change'));
+    await tick();
+    assert.deepEqual(host.extensionSettings.personaManager.pendingRestore, [id]);
+    const legacy = 'older.png';
+    settings.personas[legacy] = 'Older';
+    await checkRestore(host, nativeBackup(legacy, 'Older'));
+    const old = getItem(legacy);
+    await storePerson(legacy, { ...old.user, notes: 'intentional' }, '', null, old);
+    assert.equal(getItem(legacy).user.notes, 'intentional');
+    stop();
+    host.extensionSettings = structuredClone(host.extensionSettings);
+    t.after(watchConnections());
+    const partial = getItem(id);
+    await assert.rejects(storePerson(id, { ...partial.user, notes: 'draft' }, '', null, partial), /restorePending/);
+    await assert.rejects(activate(id), /restorePending/);
+    await assert.rejects(duplicate(id), /restorePending/);
+    await assert.rejects(remove(A), /restorePending/);
+    assert.equal(state.active, A);
+    assert.equal(Object.hasOwn(settings.persona_descriptions, id), false);
+    assert.equal(input.dispatchEvent(new Event('click', { cancelable: true })), true);
+    await checkRestore(host, source);
+    settings.persona_descriptions[id] = row;
+    await emit('saved');
+    assert.equal(host.extensionSettings.personaManager.pendingRestore, undefined);
+    guardRestore(host, A, 'delete');
+    assert.equal(getItem(id).user.body, 'Original');
+    assert.equal(getItem(id).user.depth, 8);
+    await assert.rejects(storePerson(id, { ...partial.user, notes: 'draft' }, '', null, partial), /conflict/);
+});
+
+test('an invalid file can be retried immediately and detached observers cannot publish late classifications', async t => {
+    const { host } = setup(t);
+    const input = restoreInput(t);
+    host.extensionSettings = {};
+    const stop = watchArtwork();
+    input.files = [new Blob(['junk'])];
+    input.dispatchEvent(new Event('change'));
+    await tick();
+    assert.equal(input.dispatchEvent(new Event('click', { cancelable: true })), true);
+    const read = Promise.withResolvers();
+    input.files = [{ text: () => read.promise }];
+    input.dispatchEvent(new Event('change'));
+    stop();
+    read.resolve(await nativeBackup('new.png', 'New', { description: 'Should be ignored' }).text());
+    await tick();
+    assert.deepEqual(host.extensionSettings, {});
+});
+
+for (const variant of ['native selection', 'existing name', 'edited', 'extra field', 'connected', 'other file', 'deleted and recreated']) {
+    test('only a verified new native empty row can yield to its own original: ' + variant, async t => {
+        const { host, emit, state } = setup(t);
+        const input = restoreInput(t), id = 'incoming.png';
+        const settings = host.powerUserSettings;
+        host.extensionSettings = { personaManager: {} };
+        if (variant === 'existing name') settings.personas[id] = 'River';
+        const source = nativeBackup(id, 'River', { description: 'Original' });
+        input.files = [source];
+        await checkRestore(host, source);
+        settings.personas[id] = 'River';
+        settings.persona_description = '';
+        host.name1 = 'River';
+        const blank = { description: '', position: 0, depth: 2, role: 0, lorebook: '', connections: [], title: '' };
+        if (variant === 'deleted and recreated') await emit('delete', { avatarId: id });
+        settings.persona_descriptions[id] = blank;
+        if (variant === 'edited') await emit('edit', id);
+        if (variant === 'extra field') blank.other = 'retained';
+        if (variant === 'connected') blank.connections.push(character('海.png'));
+        if (variant === 'other file') input.files = [nativeBackup(id, 'River', {})];
+        state.active = id;
+        await emit('persona', id);
+        assert.equal(settings.persona_descriptions[id], variant === 'native selection' ? undefined : blank);
+        assert.equal(unconfirmedSelection.has(settings), variant === 'native selection');
+        assert.equal(state.saves, 0);
+    });
+}
+
+test('a previously occupied ID retains the marked name after a temporary row and a late second restore', async t => {
+    const { host, state } = setup(t);
+    const id = reusable, settings = host.powerUserSettings;
+    const entry = { token: 'old', cardInfo: privateInfo, illustration: picture, favorite: true };
+    host.extensionSettings = { personaManager: { unlinked: { [id]: [entry] } } };
+    settings.personas[id] = 'Winter';
+    settings.persona_descriptions[id] = {};
+    const first = { description: 'Spring text', pmxIdentity: 'old' };
+    await checkRestore(host, nativeBackup(id, 'Spring', first));
+    assert.equal(isRestoreConflict(host, id), false);
+    delete settings.personas[id];
+    delete settings.persona_descriptions[id];
+    await checkRestore(host, nativeBackup(id, 'Autumn', { description: 'Autumn text' }));
+    settings.personas[id] = 'Autumn';
+    settings.persona_descriptions[id] = { ...first };
+    host.extensionSettings = structuredClone(host.extensionSettings);
+    reconcileOwners(host);
+    assert.equal(isRestoreConflict(host, id), true);
+    assert.equal(getItem(id).user.notes, undefined);
+    assert.equal(artwork(id), undefined);
+    assert.deepEqual(favoriteIds(), []);
+    assert.equal(pendingExtras(host).length, 1);
+    const stale = reviewRestore(host, id);
+    settings.persona_descriptions[id].description = 'Corrected';
+    assert.throws(stale, /staleAction/);
+    const reviewed = reviewRestore(host, id);
+    reviewed();
+    assert.throws(reviewed, /staleAction/);
+    assert.equal(state.saves, 1);
+    assert.equal(isRestoreConflict(host, id), false);
+    assert.equal(getItem(id).user.notes, undefined);
+    assert.equal(settings.persona_descriptions[id].pmxIdentity, undefined);
+    assert.equal(settings.persona_descriptions[id].description, 'Corrected');
+    assert.equal(pendingExtras(host).length, 1);
+});
+
+test('a legitimate rename updates account evidence and a repacked wrong-name restore stays in review', async t => {
+    const { host, emit } = setup(t);
+    host.extensionSettings = { personaManager: {} };
+    const settings = host.powerUserSettings;
+    remember({ cardInfo: { [A]: privateInfo } }, A);
+    settings.personas[A] = 'After rename';
+    await emit('renamed', { avatarId: A, oldName: '甲', newName: 'After rename' });
+    assert.equal(host.extensionSettings.personaManager.ownerNames[A], 'After rename');
+    settings.persona_descriptions[A] = structuredClone(settings.persona_descriptions[A]);
+    reconcileOwners(host);
+    assert.equal(getItem(A).user.notes, privateInfo.notes);
+    const row = structuredClone(settings.persona_descriptions[A]);
+    delete settings.personas[A];
+    delete settings.persona_descriptions[A];
+    reconcileOwners(host);
+    await checkRestore(host, nativeBackup(A, 'Someone else', row));
+    settings.personas[A] = 'Someone else';
+    settings.persona_descriptions[A] = row;
+    assert.equal(isRestoreConflict(host, A), true);
+    assert.equal(getItem(A).user.notes, undefined);
+    assert.equal(pendingExtras(host)[0].entry.ownerName, 'After rename');
+    remember({ favorites: [A] }, A);
+    const marker = row.pmxIdentity;
+    assert.equal(isRestoreConflict(host, A), true);
+    reviewRestore(host, A)();
+    assert.equal(row.pmxIdentity, marker);
+    assert.deepEqual(favoriteIds(), [A]);
+    assert.equal(pendingExtras(host).length, 1);
+});
+
+test('a conflicting body filling a name-only record requires review even without any old extras', async t => {
+    const { host } = setup(t);
+    host.extensionSettings = {};
+    delete host.powerUserSettings.persona_descriptions[A];
+    const row = { description: 'Text for another person', title: 'Their title' };
+    await checkRestore(host, nativeBackup(A, 'Other name', row));
+    host.powerUserSettings.persona_descriptions[A] = row;
+    assert.equal(isRestoreConflict(host, A), true);
+    const check = reviewRestore(host, A);
+    host.powerUserSettings.persona_descriptions[A] = { ...row };
+    assert.throws(check, /staleAction/);
+    reviewRestore(host, A)();
+    assert.equal(isRestoreConflict(host, A), false);
+});
+
+for (const early of [true, false]) {
+    test('a silent unnamed avatar needs review without overwriting its existing row, rendered early: ' + early, async t => {
+        const { host, state, emit } = setup(t);
+        host.extensionSettings = {};
+        const settings = host.powerUserSettings, id = 'unregistered.png';
+        const blank = { description: '', position: 0, depth: 2, role: 0, lorebook: '', title: '' };
+        function render() {
+            settings.personas[id] = '[Unnamed Persona]';
+            settings.persona_descriptions[id] = blank;
+        }
+        if (early) render();
+        await checkRestore(host, nativeBackup(id, 'Lake', { description: 'Lake body' }));
+        if (!early) render();
+        assert.equal(isRestoreConflict(host, id), true);
+        assert.equal(settings.persona_descriptions[id], blank);
+        assert.equal(state.saves, 0);
+        reviewRestore(host, id)();
+        await emit('saved');
+        assert.equal(isRestoreConflict(host, id), false);
+        assert.equal(settings.persona_descriptions[id], blank);
+        assert.equal(settings.personas[id], '[Unnamed Persona]');
+    });
+}
+
+function copying(t) {
+    const { host, state, emit } = setup(t);
+    host.eventTypes.PERSONA_CREATED = 'create';
+    host.extensionSettings = { personaManager: {} };
+    t.after(watchArtwork());
+    remember({ cardInfo: { [A]: privateInfo } }, A);
+    linkArtwork(A, picture);
+    const { personas, persona_descriptions: rows } = host.powerUserSettings;
+    const register = id => {
+        personas[id] = '甲';
+        rows[id] = { description: '甲' };
+        return () => emit('create', { avatarId: id, duplicatedFromAvatarId: A, name: '甲', description: '甲', title: '' });
+    };
+    return { host, state, emit, rows, register, prefs: () => host.extensionSettings.personaManager };
+}
+
+test('a late copy event retains the favorite and fills only unedited fields, including after the command returns', async t => {
+    const { host, register, prefs } = copying(t);
+    const id = 'copy.png';
+    host.SlashCommandParser.commands['persona-duplicate'] = { callback: async () => {
+        const announce = register(id);
+        remember({ favorites: [id] }, id);
+        const item = getItem(id);
+        await storePerson(id, { ...item.user, notes: 'mine' }, '', null, item);
+        await announce();
+        return id;
+    } };
+    assert.equal(await duplicate(A), id);
+    assert.deepEqual(favoriteIds(), [id]);
+    assert.deepEqual(prefs().cardInfo[id], { notes: 'mine', tags: ['one'] });
+    assert.notEqual(prefs().cardInfo[id].tags, privateInfo.tags);
+    assert.deepEqual(artwork(id), picture);
+    assert.deepEqual(prefs().cardInfo[A], privateInfo);
+});
+
+test('clearing notes and tags while a copy uploads cannot bring them back or affect another copy', async t => {
+    const { register, prefs } = copying(t);
+    const announce = register(B);
+    for (const patch of [privateInfo, { notes: '', tags: [] }]) {
+        const item = getItem(B);
+        await storePerson(B, { ...item.user, ...patch }, '', null, item);
+    }
+    await announce();
+    assert.equal(prefs().cardInfo[B], undefined);
+    await register(C)();
+    assert.deepEqual(prefs().cardInfo[C], privateInfo);
+});
+
+test('a manual link survives a late copy event or a write during module loading, without a second save', async t => {
+    const { host, state, register, prefs } = copying(t);
+    for (const id of [B, C]) {
+        const announce = register(id);
+        const pending = id === C && announce();
+        const entry = { favorite: true, cardInfo: { notes: 'mine', tags: ['two'] }, illustration: { ...picture, key: 'cd'.repeat(16) } };
+        prefs().unlinked = { [stock]: [entry] };
+        recoverExtras(host, stock, entry, id);
+        const saves = state.saves;
+        await (pending || announce());
+        assert.equal(state.saves, saves);
+        assert.ok(favoriteIds().includes(id));
+        assert.deepEqual(prefs().cardInfo[id], entry.cardInfo);
+        assert.deepEqual(artwork(id), entry.illustration);
+    }
+});
+
+test('a copy cannot inherit from a replacement source or write to a replacement target', async t => {
+    const { register, rows, prefs } = copying(t);
+    const late = register(B);
+    const pending = register(C)();
+    rows[C] = { ...rows[C] };
+    await pending;
+    rows[A] = { description: 'replacement' };
+    remember({ cardInfo: { [A]: { notes: 'unrelated' } } }, A);
+    linkArtwork(A, picture);
+    await late();
+    for (const id of [B, C]) {
+        assert.equal(prefs().cardInfo[id], undefined);
+        assert.equal(artwork(id), undefined);
+    }
+});
+
+for (const how of ['auto', 'manual', 'saved', 'star']) {
+    test('a delayed deletion cannot clear the following owner of the same filename: ' + how, async t => {
+        const { host, state, rows, prefs, emit } = copying(t);
+        const entry = { token: 'returning', favorite: true, cardInfo: { notes: 'kept', tags: ['two'] }, illustration: picture };
+        const { personas } = host.powerUserSettings;
+        delete personas[A];
+        delete rows[A];
+        // The previous account's entry must survive, even if the live and deleted names match.
+        prefs().unlinked = { [A]: [entry] };
+        personas[A] = '甲';
+        rows[A] = how === 'auto' ? { pmxIdentity: entry.token } : {};
+        if (how === 'auto') getItem(A);
+        if (how === 'manual') recoverExtras(host, A, entry, A);
+        if (how === 'saved') remember({ cardInfo: { [A]: { notes: 'new' } } }, A);
+        if (how === 'star') remember({ favorites: [A] }, A);
+        const before = structuredClone(prefs());
+        assert.equal(before.owners[A], rows[A].pmxIdentity);
+        assert.ok(before.owners[A]);
+        const saves = state.saves;
+        await emit('delete', { avatarId: A, name: '甲' });
+        assert.deepEqual(prefs(), before);
+        assert.equal(state.saves, saves);
+    });
+}
+
+test('deleting while the gallery is open removes just the newly detached entry, once', async t => {
+    const { host, state, rows, prefs, emit } = copying(t);
+    const archived = { token: 'older', cardInfo: { notes: 'archived' } };
+    prefs().unlinked = { [A]: [archived] };
+    remember({ favorites: [A] }, A);
+    const backup = structuredClone(rows[A]);
+    delete host.powerUserSettings.personas[A];
+    delete rows[A];
+    assert.deepEqual(favoriteIds(), []);
+    assert.equal(pendingExtras(host).length, 2);
+    const saves = state.saves;
+    await emit('delete', { avatarId: A, name: '甲' });
+    await emit('delete', { avatarId: A, name: '甲' });
+    assert.deepEqual(pendingExtras(host), [{ id: A, entry: archived }]);
+    assert.equal(state.saves, saves + 1);
+    host.powerUserSettings.personas[A] = '甲';
+    rows[A] = backup;
+    assert.equal(getItem(A).user.notes, undefined);
+    assert.deepEqual(favoriteIds(), []);
+    assert.equal(artwork(A), undefined);
+});
+
+test('an owner detached at startup is never discarded as part of a later deletion', async t => {
+    const { host, rows, emit, prefs } = copying(t);
+    delete host.powerUserSettings.personas[A];
+    delete rows[A];
+    reconcileOwners(host);
+    const before = structuredClone(prefs().unlinked);
+    assert.equal(before[A][0].cardInfo.notes, privateInfo.notes);
+    await emit('delete', { avatarId: A, name: '甲' });
+    assert.deepEqual(prefs().unlinked, before);
+});
+
+for (const change of [{ lorebook: 'other' }, { position: 4 }, { depth: 7 }, { role: 2 }]) {
+    test('copy notification cannot match a new source differing only in ' + Object.keys(change)[0], async t => {
+        const { rows, register, prefs } = copying(t);
+        const finish = register(B);
+        rows[A] = { description: '甲', ...change };
+        remember({ cardInfo: { [A]: { notes: 'not the parent' } } }, A);
+        linkArtwork(A, picture);
+        await finish();
+        assert.equal(prefs().cardInfo[B], undefined);
+        assert.equal(artwork(B), undefined);
+    });
+}
+
+test('even a byte-identical replacement added after the copy cannot pass on its private data', async t => {
+    const { host, rows, register, prefs } = copying(t);
+    const { personas } = host.powerUserSettings;
+    const copy = 'late.png';
+    const finish = register(copy);
+    delete personas[A];
+    delete rows[A];
+    personas[A] = '甲';
+    rows[A] = { description: '甲' };
+    remember({ cardInfo: { [A]: { notes: 'unrelated' } } }, A);
+    linkArtwork(A, picture);
+    await finish();
+    assert.equal(prefs().cardInfo[copy], undefined);
+    assert.equal(artwork(copy), undefined);
+    await register('new.png')();
+    assert.equal(prefs().cardInfo['new.png'].notes, 'unrelated');
+    assert.deepEqual(artwork('new.png'), picture);
+});
+
+test('a command with no creation event still removes stale extras from a reused ID', async t => {
+    const { host, register, prefs } = copying(t);
+    const id = 'copy.png';
+    prefs().favorites = [id];
+    prefs().cardInfo[id] = { notes: 'unrelated' };
+    prefs().illustrations[id] = picture;
+    host.SlashCommandParser.commands['persona-duplicate'] = { callback: () => { register(id); return id; } };
+    await duplicate(A);
+    assert.deepEqual(favoriteIds(), []);
+    assert.deepEqual(prefs().cardInfo[id], privateInfo);
+    assert.equal(artwork(id), undefined);
+});
 
 test('rename moves exact avatar connections once and keeps groups, foreign fields and other owners', async t => {
     const { host, state, emit, stop, listeners } = setup(t);
@@ -477,6 +875,193 @@ test('same-name chat switches use an existing explicit chat lock for characters 
     assert.ok(state.requests.every(({ url, init }) => url === '/api/avatars/get' && init.method === 'POST'));
     assert.equal(host.chatMetadata.persona, A);
     assert.equal(state.saves, 0);
+});
+
+for (const target of [1, 'garden']) {
+    test('same-name auto-lock can retain the current connected or default avatar without setting it again: ' + target, async t => {
+        const { host, state, go, emit } = setup(t);
+        const settings = host.powerUserSettings;
+        settings.persona_auto_lock = true;
+        if (target === 1) settings.persona_descriptions[A].connections = [character('海.png')];
+        else settings.default_persona = A;
+        const commands = [];
+        host.SlashCommandParser.commands['persona-lock'] = { callback: async (args, value) => {
+            commands.push([args.type, value]);
+            host.chatMetadata.persona = state.active;
+            await emit('lock', { type: 'chat' });
+        } };
+        await go(target, null);
+        await emit('chat', state.name);
+        assert.deepEqual(commands, [['chat', 'on']]);
+        assert.deepEqual(state.selections, []);
+        assert.equal(host.chatMetadata.persona, A);
+    });
+}
+
+test('same-name auto-lock rechecks the preference after the final asynchronous avatar read', async t => {
+    const { host, state, go } = setup(t);
+    const settings = host.powerUserSettings;
+    settings.persona_auto_lock = true;
+    settings.default_persona = A;
+    const waiting = Promise.withResolvers(), read = Promise.withResolvers();
+    let writes = 0;
+    host.SlashCommandParser.commands['persona-lock'] = { callback: () => { writes++; } };
+    state.response = () => {
+        state.get = () => { waiting.resolve(); return read.promise; };
+        return Response.json([A]);
+    };
+    const switching = go(1, null);
+    await waiting.promise;
+    settings.persona_auto_lock = false;
+    read.resolve(A);
+    await switching;
+    assert.equal(writes, 0);
+    assert.equal(host.chatMetadata.persona, undefined);
+});
+
+for (const order of ['before', 'after']) {
+    for (const move of ['same title', 'return', 'manual', 'ordinary']) {
+        test('a native async choice remains scoped to its own question: ' + move + ' / ' + order, async t => {
+            let ask, question;
+            const { host, go, state, emit } = setup(t, () => ask?.());
+            const settings = host.powerUserSettings;
+            settings.persona_allow_multi_connections = true;
+            settings.persona_descriptions[A].connections = settings.persona_descriptions[B].connections = [character('海.png')];
+            const reached = Promise.withResolvers(), reply = Promise.withResolvers();
+            const answer = async data => { reached.resolve(); data.selected = await reply.promise; };
+            if (order === 'before') host.eventSource.makeFirst('choose', answer);
+            else host.eventSource.on('choose', answer);
+            ask = () => {
+                ask = null;
+                question = { personas: [A, B], connection: character('海.png'), selected: undefined };
+                return emit('choose', question);
+            };
+            const first = go(1, null, 'Second');
+            await reached.promise;
+            if (move === 'same title') await go('garden', C, 'Second');
+            if (move === 'return') {
+                await go(0, A);
+                await go(1, null, 'Second');
+            }
+            if (move === 'manual') {
+                state.active = A;
+                await emit('persona', A);
+            }
+            reply.resolve(B);
+            await first;
+            assert.equal(question.selected, move === 'ordinary' ? B : null);
+            assert.deepEqual(question.personas, [A, B]);
+            if (move === 'same title') assert.deepEqual([state.active, host.chatMetadata.persona], [C, C]);
+        });
+    }
+}
+
+for (const variant of ['explicit candidate', 'unavailable', 'different chat', 'no default']) {
+    test('a stale choice preserves the current lock where possible and warns only on a possible native fallback: ' + variant, async t => {
+        let ask;
+        const warnings = [];
+        const { host, go, emit, state } = setup(t, () => ask?.(), undefined, check => warnings.push(check));
+        const settings = host.powerUserSettings;
+        settings.persona_auto_lock = true;
+        settings.persona_allow_multi_connections = true;
+        if (variant !== 'no default') settings.default_persona = B;
+        const request = { personas: [A, variant === 'explicit candidate' ? C : B], connection: character('海.png'), selected: undefined };
+        const waiting = Promise.withResolvers(), reply = Promise.withResolvers();
+        host.eventSource.on('choose', async data => { waiting.resolve(); data.selected = await reply.promise; });
+        ask = () => { ask = null; return emit('choose', request); };
+        const old = go(1, null, 'Second');
+        await waiting.promise;
+        await go('garden', C, variant === 'different chat' ? 'Third' : 'Second');
+        reply.resolve(A);
+        await old;
+        assert.equal(request.selected, variant === 'explicit candidate' ? C : null);
+        assert.equal(warnings.length, variant === 'unavailable' ? 1 : 0);
+        assert.equal(settings.default_persona, variant === 'no default' ? undefined : B);
+        if (warnings.length) {
+            assert.ok(warnings[0]());
+            await go(0, A, 'Fourth');
+            assert.equal(warnings[0](), false);
+        }
+        assert.equal(state.saves, 0);
+    });
+}
+
+test('a multi-persona check stops at the second match while the menu can still list every link', async t => {
+    const warnings = [];
+    const { host, state, go } = setup(t, undefined, current => warnings.push(current));
+    const prefs = host.powerUserSettings;
+    prefs.persona_allow_multi_connections = true;
+    const rows = prefs.persona_descriptions;
+    rows[A].connections = rows[B].connections = [character('海.png')];
+    let reads = 0;
+    rows[C] = { get connections() { reads++; return [character('海.png')]; } };
+    await go(1, null);
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0]());
+    assert.equal(reads, 0);
+    assert.deepEqual(connectedIds(host), [A, B, C]);
+    assert.equal(reads, 1);
+    assert.deepEqual(state.selections, []);
+});
+
+test('a delayed reminder rechecks the two candidates directly and rescans only when they change', async t => {
+    const warnings = [];
+    const { host, go } = setup(t, undefined, current => warnings.push(current));
+    const prefs = host.powerUserSettings;
+    prefs.persona_allow_multi_connections = true;
+    const rows = prefs.persona_descriptions;
+    for (const id of [A, B, C]) rows[id].connections = [character('海.png')];
+    let scans = 0;
+    prefs.persona_descriptions = new Proxy(rows, { ownKeys(target) { scans++; return Reflect.ownKeys(target); } });
+    await go(1, null);
+    assert.ok(warnings[0]());
+    assert.equal(scans, 1);
+    rows[A].connections = [];
+    assert.ok(warnings[0](), 'two other candidates remain');
+    assert.equal(scans, 2);
+    delete prefs.personas[B];
+    assert.ok(!warnings[0]());
+    assert.equal(scans, 3);
+});
+
+test('missed same-name choices warn once without selecting, writing or loading avatars', async t => {
+    const warnings = [];
+    const { host, state, go, emit, stop } = setup(t, undefined, current => warnings.push(current));
+    const prefs = host.powerUserSettings;
+    prefs.default_persona = C;
+    prefs.persona_allow_multi_connections = true;
+    for (const key of [B, C]) prefs.persona_descriptions[key].connections = [character('海.png'), group('garden')];
+    await go(1, null);
+    assert.ok(warnings[0]());
+    await emit('chat', state.name);
+    await go(1, null);
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0](), 'the same target reloading while translations load still needs the reminder');
+    await go('garden', null);
+    assert.ok(!warnings[0]());
+    assert.ok(warnings[1]());
+    await emit('persona', B);
+    assert.ok(!warnings[1]());
+    await go(1, null);
+    stop();
+    assert.ok(!warnings[2]());
+    assert.deepEqual([state.selections, state.requests, state.saves, host.chatMetadata], [[], [], 0, {}]);
+});
+
+test('ordinary chats, native prompts, manual choices, chat locks and exclusive conflicts stay silent', async t => {
+    let count = 0, before;
+    const { host, state, go, emit } = setup(t, () => before?.(), () => count++);
+    const prefs = host.powerUserSettings;
+    for (const key of [B, C]) prefs.persona_descriptions[key].connections = [character('海.png'), group('garden')];
+    await go(1, null);
+    prefs.persona_allow_multi_connections = true;
+    await go('garden', A);
+    await go(1, null, '第二章');
+    before = () => emit('choose', { personas: [B, C] });
+    await go('garden', null, '第二章');
+    before = () => emit('persona', B);
+    await go(1, null, '第二章');
+    assert.deepEqual([count, state.selections, state.requests, state.saves], [0, [], [], 0]);
 });
 
 test('different names, unlocked connections, active locks and stale event data are left to the host', async t => {
@@ -618,6 +1203,83 @@ test('a real selection clears an uncertain current persona, lock changes alone d
     assert.ok(unconfirmedSelection.has(host.powerUserSettings));
     await emit('persona', B);
     assert.equal(unconfirmedSelection.has(host.powerUserSettings), false);
+});
+
+test('startup with a restored row does not trust stale injection fields or change a temporary name', async t => {
+    const { host, stop, state } = setup(t);
+    stop();
+    const p = host.powerUserSettings;
+    host.name1 = '临时姓名';
+    p.persona_descriptions[A] = { description:'正文', position:1, depth:0, role:2, lorebook:'书' };
+    Object.assign(p, { persona_description:'正文', persona_description_position:0, persona_description_depth:0,
+        persona_description_role:2, persona_description_lorebook:'书' });
+    for (const changes of [{}, {persona_description:'旧正文'}, {persona_description_position:3},
+        {persona_description_depth:4}, {persona_description_role:1}, {persona_description_lorebook:'旧书'}]) {
+        const expected = structuredClone(p);
+        Object.assign(p,changes);
+        const before = structuredClone(p);
+        const detach = watchConnections();
+        await tick();
+        assert.equal(await current(), Object.keys(changes).length ? '' : A);
+        assert.deepEqual(p,before);
+        assert.equal(host.name1,'临时姓名');
+        assert.equal(state.saves,0);
+        detach();
+        unconfirmedSelection.delete(p);
+        Object.assign(p,expected);
+    }
+});
+
+test('implicit host defaults still allow a locked same-name chat to select its own persona', async t => {
+    const { host, state, go } = setup(t);
+    const prefs = host.powerUserSettings;
+    prefs.persona_description = '甲';
+    Object.assign(prefs.persona_descriptions[A], { position: 0, role: 0, depth: 2, lorebook: '' });
+    await tick();
+    assert.equal(await current(), A);
+    await go(1, C);
+    assert.equal(await current(), C);
+    assert.deepEqual(state.selections.map(step => step.value), [C]);
+    assert.equal(state.saves, 0);
+});
+
+test('missing host fields do not match non-default values, including zero depth', async t => {
+    const { host, state } = setup(t);
+    const prefs = host.powerUserSettings;
+    prefs.persona_description = '甲';
+    prefs.persona_descriptions[A].depth = 0;
+    await tick();
+    assert.equal(await current(), '');
+    assert.equal(state.saves, 0);
+});
+
+test('a late deletion notice leaves an already reselected owner active', async t => {
+    const { host, emit } = setup(t);
+    const p = host.powerUserSettings;
+    await tick();
+    p.persona_descriptions[A] = { description:'恢复的身份' };
+    await emit('persona', A);
+    assert.equal(await current(), A);
+    await emit('delete', { avatarId: A });
+    assert.equal(await current(), A);
+});
+
+test('same-ID replacement blocks sync before the old native deletion notification arrives', async t => {
+    const { host, emit } = setup(t);
+    const settings = host.powerUserSettings;
+    const { matchesSelection } = await import('../dist/connections.js');
+    await tick();
+    assert.equal(await current(), A);
+    settings.persona_descriptions[A].description = '原地更新';
+    assert.equal(await current(), A);
+    settings.persona_descriptions[A] = { ...settings.persona_descriptions[A] };
+    assert.equal(matchesSelection(A, settings), false);
+    assert.equal(await current(), '');
+    await assert.rejects(toggleLock(A, 'chat'), /missing/);
+    await emit('delete', { avatarId: A });
+    assert.equal(await current(), '');
+    await emit('persona', A);
+    assert.equal(await current(), A);
 });
 
 test('native deletion blocks fallback before and after notification until a real selection', async t => {
@@ -915,4 +1577,84 @@ test('token failures belong only to the same visible editor and unchanged text',
         await tick();
         assert.deepEqual(notices, action === 'stay' ? ['failed'] : []);
     }
+});
+
+for (const side of ['source', 'copy', 'both', 'replacement']) {
+    test('editing native fields during a copy preserves inheritance only for the observed pair: ' + side, async t => {
+        const { host, register, rows, prefs } = copying(t);
+        host.SlashCommandParser.commands['persona-update'] = { callback: args => {
+            rows[args.persona].description = args.description;
+            return args.persona;
+        } };
+        const finish = register(B);
+        for (const id of side === 'source' ? [A] : side === 'copy' ? [B] : [B, A]) {
+            const before = getItem(id);
+            await storePerson(id, { ...before.user, body: 'edit ' + id }, '', null, before);
+        }
+        if (side === 'replacement') rows[B] = { ...rows[B], description: 'not the copy' };
+        await finish();
+        assert.equal(rows[B].description, side === 'replacement' ? 'not the copy' : side === 'source' ? '甲' : 'edit ' + B);
+        assert.deepEqual(prefs().cardInfo[B], side === 'replacement' ? undefined : privateInfo);
+        assert.deepEqual(artwork(B), side === 'replacement' ? undefined : picture);
+    });
+}
+
+test('already queued copy and delete listeners stop when the extension is disabled', async t => {
+    const { host, state } = setup(t);
+    host.eventTypes.PERSONA_CREATED = 'added';
+    const queued = {};
+    const on = host.eventSource.on;
+    host.eventSource.on = (key, callback) => { on(key, callback); queued[key] = callback; };
+    host.extensionSettings = { personaManager: {} };
+    const stop = watchArtwork();
+    remember({ cardInfo: { [A]: privateInfo } }, A);
+    const before = state.saves;
+    const pending = queued.added({ avatarId: B, duplicatedFromAvatarId: A });
+    stop();
+    await pending;
+    await queued.delete({ avatarId: A });
+    assert.equal(state.saves, before);
+    assert.deepEqual(host.extensionSettings.personaManager.cardInfo, { [A]: privateInfo });
+});
+
+for (const operation of ['set', 'update', 'duplicate', 'delete']) {
+    test('a last-moment identity change cannot redirect persona-' + operation, async t => {
+        const { host, state, emit } = setup(t);
+        await Promise.resolve();
+        host.powerUserSettings.personas[C] = B;
+        const target = getItem(B);
+        const issued = [];
+        host.SlashCommandParser.commands['persona-' + operation] = { callback: () => { issued.push(operation); return B; } };
+        state.get = id => {
+            if (!id) return state.active;
+            queueMicrotask(() => { state.active = C; void emit('persona', C); });
+            return id;
+        };
+        const run = {
+            set: () => activate(B),
+            update: () => storePerson(B, { ...target.user, body: 'changed' }, '', null, target),
+            duplicate: () => duplicate(B),
+            delete: () => remove(B),
+        };
+        await assert.rejects(run[operation](), /avatarCollision/);
+        assert.deepEqual(issued, []);
+        assert.ok(Object.hasOwn(host.powerUserSettings.personas, C));
+    });
+}
+
+test('a finished large restore cannot block ordinary name-only entries created afterwards', async t => {
+    const { host, emit } = setup(t);
+    const input = restoreInput(t), settings = host.powerUserSettings;
+    host.extensionSettings = { personaManager: {} };
+    const source = { size: 6 * 1024 * 1024 + 1, text: assert.fail };
+    input.files = [source];
+    await checkRestore(host, source);
+    settings.personas['large.png'] = 'Large';
+    assert.throws(() => guardRestore(host, 'large.png'), /restorePending/);
+    settings.persona_descriptions['large.png'] = { description: 'full' };
+    input.files = [];
+    await emit(host.eventTypes.SETTINGS_UPDATED);
+    settings.personas['later.png'] = 'Later';
+    guardRestore(host, 'later.png');
+    guardRestore(host, A, 'delete');
 });

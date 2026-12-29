@@ -399,7 +399,7 @@ test('nullable command options survive native JSON and character book import wit
 
 test('command conversion is limited to supported fields and validated primitive values', () => {
     const fields = {
-        position: '4', depth: '3', role: '3', sticky: '1e3', cooldown: '0x10', delay: '1..5', scan_depth: '9007199254740992',
+        position: '4', depth: '3', role: '3', sticky: '1e309', cooldown: '0x10', delay: '1..5', scan_depth: '9007199254740992',
         case_sensitive: 'arbitrary', match_whole_words: ['true'], use_group_scoring: {}, group_override: 'true',
         useProbability: -1, delay_until_recursion: -1.5, automation_id: 'private', unknown: 'private',
     };
@@ -419,9 +419,42 @@ test('nullable command fields accept on/off and decimal spellings of whole numbe
     }
 });
 
+test('nonempty boolean commands preserve native matching without leaking unrecognized text', () => {
+    for (const [value, expected] of [['yes', true], ['NO', true], [' null ', true], ['false', true], [false, false],
+        [true, true], [null], ['arbitrary'], ['{{user}}'], [{}], [['yes']]]) {
+        const local = { caseSensitive: value, matchWholeWords: value, useGroupScoring: value };
+        const portable = { case_sensitive: value, match_whole_words: value, use_group_scoring: value };
+        for (const entries of [{ 0: { uid: 0, content: '', ...local } }, [{ content: '', extensions: portable }]]) {
+            const book = normalizeBook({ entries }, 'A');
+            const flags = expected === undefined ? {} : {
+                case_sensitive: expected, match_whole_words: expected, use_group_scoring: expected,
+            };
+            assert.deepEqual(book.entries[0].extensions, flags);
+            assert.equal(book.entries[0].case_sensitive, expected);
+            assert.deepEqual(normalizeBook(JSON.parse(JSON.stringify(book)), 'A'), book);
+        }
+    }
+});
+
+test('only entry scan depth follows native numeric command coercion, including a zero-length scan', () => {
+    for (const [value, expected] of [['-0', 0], ['-1', 0], ['00000000000000001', 1], ['0x1', 1],
+        [' 0X10 ', 16], ['0o17', 15], ['0b11', 3], ['-.5', 0], ['-1e1', 0], [''], [' '], ['0b2'], ['0x'],
+        ['1_000'], ['-0x1'], ['-Infinity'], ['-9007199254740992'], ['1e309'], ['1ms'], [false], [[1]]]) {
+        const timers = { sticky: value, cooldown: value, delay: value };
+        const native = { 0: { uid: 0, content: '', scanDepth: value, ...timers } };
+        const card = [{ content: '', extensions: { scan_depth: value, ...timers } }];
+        for (const entries of [native, card]) {
+            const book = normalizeBook({ entries, scan_depth: value }, 'A');
+            assert.deepEqual(book.entries[0].extensions, expected === undefined ? {} : { scan_depth: expected });
+            assert.equal(book.scan_depth, undefined);
+            assert.deepEqual(normalizeBook(JSON.parse(JSON.stringify(book)), 'A'), book);
+        }
+    }
+});
+
 test('fractional timing survives numeric inputs and decimal command text without relaxing other fields', () => {
     for (const [value, expected] of [[0, 0], [0.5, 0.5], [1.5, 1.5], [2, 2], ['1.5', 1.5], [' +2.50 ', 2.5],
-        ['.5', 0.5], ['2.', 2], [-1], [Infinity], [NaN], [true], ['.'], [''], ['-0.5'], ['1e3'], ['0x10'],
+        ['.5', 0.5], ['2.', 2], ['1e3', 1000], [-1], [Infinity], [NaN], [true], ['.'], [''], ['-0.5'], ['0x10'],
         ['1.5s'], ['9007199254740992'], [9007199254740992], ['1,5'], [{}], [[1.5]]]) {
         const fields = { sticky: value, cooldown: value, delay: value, role: '1.5', delay_until_recursion: '1.5' };
         const wanted = expected == null ? {} : { sticky: expected, cooldown: expected, delay: expected };
@@ -433,8 +466,25 @@ test('fractional timing survives numeric inputs and decimal command text without
     }
 });
 
+test('only entry scan depth and timers accept in-range decimal exponents from commands', () => {
+    for (const [value, expected] of [['1e1', 10], [' +3.E+0 ', 3], ['.25e2', 25], ['25e-1', 2.5],
+        ['9007199254740991e0', Number.MAX_SAFE_INTEGER], ['9007199254740992e0'], ['1e309'],
+        ['.e2'], ['1e'], ['2e+'], ['1e--2'], ['1e2e3'], ['1e 2'], ['1e2ms']]) {
+        const fields = { sticky: value, cooldown: value, delay: value, role: '1e0', depth: '2e0', delayUntilRecursion: '1e0' };
+        const native = { 0: { uid: 0, content: '', key: [], scanDepth: value, ...fields } };
+        const card = [{ content: '', extensions: { scan_depth: value, ...fields, delay_until_recursion: '1e0' } }];
+        const wanted = expected === undefined ? {} : { scan_depth: expected, sticky: expected, cooldown: expected, delay: expected };
+        for (const entries of [native, card]) {
+            const book = normalizeBook({ entries, scan_depth: value }, 'A');
+            assert.deepEqual(book.entries[0].extensions, wanted, value);
+            assert.equal(book.scan_depth, undefined);
+            assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+        }
+    }
+});
+
 test('only sticky and cooldown retain the truthiness of a validated decimal zero from a command', () => {
-    for (const input of ['0', '0.0', '+0', '.0', '  +000.00  ', 0]) {
+    for (const input of ['0', '0.0', '+0', '.0', '  +000.00  ', '0e2', '+.0E-3', 0]) {
         const value = typeof input === 'string' ? '0' : 0;
         for (const timer of ['sticky', 'cooldown']) {
             const fields = { sticky: '1', cooldown: '1', delay: input, [timer]: input };
@@ -449,13 +499,14 @@ test('only sticky and cooldown retain the truthiness of a validated decimal zero
 
 test('entry scan depth accepts decimal commands and injection depth stays numeric, without relaxing other options', () => {
     for (const value of [1.5, 0.5, '1.5', ' +.5 ', NaN, Infinity, -1, '-0.5', '1e3', '0x10', 'x', true, {}, [1.5], 2 ** 53]) {
-        const valid = [1.5, 0.5, '1.5', ' +.5 '].includes(value);
+        const valid = [1.5, 0.5, '1.5', ' +.5 ', '1e3'].includes(value);
         const fields = { depth: value, role: '1.5', position: 2.5 };
         const native = { 1: { uid: 1, content: '', key: [], scanDepth: value, ...fields } };
         const card = [{ content: '', extensions: { scan_depth: value, ...fields } }];
         for (const entries of [native, card]) {
             const book = normalizeBook({ entries, scan_depth: 1.5 }, 'A');
             const expected = valid ? { scan_depth: Number(value) } : {};
+            if (value === '-0.5' || value === '0x10') expected.scan_depth = Math.max(0, Number(value));
             if (valid && typeof value === 'number') expected.depth = value;
             assert.deepEqual(book.entries[0].extensions, expected);
             assert.equal(book.scan_depth, undefined);

@@ -1,16 +1,22 @@
 import { activate, api, avatarExists, bindNewBook, bookTicket, checkBinding, collidesWithName, confirmBook, confirmSettings, current, duplicate, favoriteIds, fetchImage, forgetFavorite,
-    getItem, hasItem, list, loadPortrait, matchesCreation, portrait, replaced, type BookTicket, type CopyReceipt, type SaveReceipt,
+    getItem, hasItem, list, loadPortrait, matchesCreation, noteAvatarOverwrite, submittedEdits, portrait, replaced, type BookTicket, type CopyReceipt, type SaveReceipt,
     preferences, readBook, remove, sameProfile, stillBound, storePerson, toggleLock, validatePerson, viewPrefs, type Item, type Lock } from './host.js';
 import { button, downloadFile, make } from './dom.js';
-import { onChatReady, stillSameChat } from './connections.js';
-import { artUrl, artwork, avatarMatches, confirmAvatar, exportArt, linkArtwork, prepareSource, readArtwork, sameArt, storeWithArtwork, type DraftArt } from './art.js';
+import { guardRestore, isRestoreConflict, onChatReady, reviewRestore, stillSameChat } from './connections.js';
+import { artUrl, artwork, avatarMatches, confirmAvatar, exportArt, inheritArtwork, linkArtwork, prepareSource, readArtwork, sameArt, storeWithArtwork, type DraftArt } from './art.js';
 import { boundedRead, work } from './jobs.js';
 import type { Label, Translations } from './labels.js';
 import { normalizeBook, orientBook, type Book } from './lore.js';
 import { emptyProfile, fileLabel, mayRenameCharacter, selectText, turn, type Extract, type Profile } from './profile.js';
 import { drawEditor, drawList, drawToolbar } from './views.js';
 
-type PendingSettings = 'settings' | 'copyWithoutAvatar';
+type UploadedAvatar = { image: Blob; card: boolean };
+type PendingSettings = {
+    kind: 'settings' | 'copyWithoutAvatar';
+    fields?: ReadonlySet<string>;
+    book?: BookTicket;
+    avatar?: UploadedAvatar;
+};
 
 export type Draft = {
     id: string | null;
@@ -100,9 +106,17 @@ function focusPane(s: Library, pane?: HTMLElement) {
     pane.focus({ preventScroll: true });
 }
 
+// 仅在本页内存里保留未确认的记录和核对凭据。ID 和描述对象都要匹配，不能交给同名卡或替换后的记录。
+const pendingSaves = new WeakMap<object, { id: string; pending: PendingSettings }>();
+function owner(id: string) {
+    const rows = api().powerUserSettings.persona_descriptions;
+    const row = Object.hasOwn(rows, id) ? rows[id] : undefined;
+    return row && typeof row === 'object' ? row : undefined;
+}
+
 // 每次提交单独保护。上一个窗口的请求晚到时，不能解除新窗口的离页提醒。
-function protectSave(signal: AbortSignal) {
-    const prevent = (event: BeforeUnloadEvent) => event.preventDefault();
+function protectSave(signal: AbortSignal, active?: () => boolean) {
+    const prevent = (event: BeforeUnloadEvent) => { if (!active || active()) event.preventDefault(); };
     const release = () => {
         window.removeEventListener('beforeunload', prevent);
         signal.removeEventListener('abort', release);
@@ -112,15 +126,67 @@ function protectSave(signal: AbortSignal) {
     return release;
 }
 
-function waitForSave(s: Library) {
-    return confirmSettings(s.abort.signal, () => s.note(s.tr('savingSettings'), false, 0));
+function waitForSave(s: Library, id: string) {
+    return confirmSettings(id, s.abort.signal, () => s.note(s.tr('savingSettings'), false, 0));
+}
+
+// 头像已经传过了。只临时生成核对用的地址，不放回可上传的 photo 字段，避免重试覆盖新图。
+async function matchesUpload(id: string, avatar: UploadedAvatar) {
+    let url: string | undefined;
+    try {
+        url = URL.createObjectURL(avatar.image);
+        return await avatarMatches(id, url, { uploaded: avatar.card ? avatar.image : undefined });
+    } catch { return false; }
+    finally { if (url) URL.revokeObjectURL(url); }
+}
+
+// 同一张卡改文字或换头像都会收到更新。只在核完图后又收到通知时重新核图。
+function watchUpload(id: string, signal: AbortSignal) {
+    const { eventSource, eventTypes } = api();
+    const event = eventTypes?.PERSONA_UPDATED;
+    if (!event || !eventSource?.on || !eventSource.removeListener || signal.aborted) return;
+    let revision = 0, stopped = false;
+    const changed = (data: unknown) => {
+        const target = typeof data === 'string' ? data : (data as { avatarId?: unknown } | null)?.avatarId;
+        if (target === id || typeof target !== 'string') revision++;
+    };
+    const stop = () => {
+        if (stopped) return;
+        stopped = true;
+        eventSource.removeListener(event, changed);
+        signal.removeEventListener('abort', stop);
+    };
+    eventSource.on(event, changed);
+    signal.addEventListener('abort', stop, { once: true });
+    return { stop, get revision() { return revision; } };
 }
 
 // 头像或设置未确认时，原生 ID 已经存在。重试只补缺的那一步，不再新建或复制。
 type Retry = PendingSettings | Blob;
-async function showSaved(s: Library, id: string | undefined, keepFilters: boolean, retry?: Retry) {
-    const currentId = await current().catch(() => '');
-    if (s.abort.signal.aborted) return;
+function loadItem(s: Library, item?: Item, retry?: Retry) {
+    s.releasePending?.();
+    delete s.releasePending;
+    s.form = draft(item);
+    const record = item && owner(item.id);
+    const submitted = retry instanceof Blob ? undefined : retry;
+    if (item && record && submitted) pendingSaves.set(record, { id: item.id, pending: submitted });
+    const saved = record && pendingSaves.get(record);
+    const pending = submitted ?? (saved && saved.id === item?.id ? saved.pending : undefined);
+    s.dirty = !!(pending || retry);
+    if (pending) {
+        s.form.settingsPending = pending;
+        if (pending.book) s.form.pendingWorld = pending.book;
+        s.releasePending = protectSave(s.abort.signal, () => s.modal.open && !!s.form.settingsPending);
+        s.note(s.tr('settingsPending'), true, 0);
+    }
+    if (retry instanceof Blob) {
+        s.form.photo = retry;
+        s.form.preview = URL.createObjectURL(retry);
+        s.note(s.tr('avatarPending'), true);
+    }
+}
+
+function showSaved(s: Library, currentId: string, id: string | undefined, keepFilters: boolean, retry?: Retry) {
     s.active = currentId;
     s.items = list();
     if (!keepFilters) {
@@ -131,16 +197,8 @@ async function showSaved(s: Library, id: string | undefined, keepFilters: boolea
     }
     const selected = s.items.find(item => item.id === (id ?? currentId));
     // 删除后可查看首张，但不能把它标为正在使用。写入目标消失时也不能把重试交给另一张。
-    s.form = draft(selected ?? (id ? undefined : s.items[0]));
-    s.dirty = !!selected && !!retry;
-    if (selected && retry) {
-        if (typeof retry === 'string') s.form.settingsPending = retry;
-        else {
-            s.form.photo = retry;
-            s.form.preview = URL.createObjectURL(retry);
-        }
-        s.note(s.tr(s.form.settingsPending ? 'settingsPending' : 'avatarPending'), true);
-    } else if (!id && !currentId && s.items.length) s.note(s.tr('deletedPending'), true);
+    loadItem(s, selected ?? (id ? undefined : s.items[0]), retry);
+    if (!id && !currentId && s.items.length) s.note(s.tr('deletedPending'), true);
     s.draw(keepFilters, id ?? s.form.id ?? undefined);
 }
 
@@ -179,6 +237,7 @@ export class Library {
     form = draft();
     mobileDetail = false;
     private timer = 0;
+    releasePending?: () => void;
     private overwrittenAvatar = '';
     private failedImport?: 'card' | 'book';
     private reading: AbortController | undefined;
@@ -230,10 +289,10 @@ export class Library {
         }
         // 控件被禁用或移除时，键盘事件有时落在 body。仅在本窗口独占弹层时兜底。
         window.addEventListener('keydown', e => {
-            if (e.key !== 'Escape' || e.target !== document.body || !this.modal.open ||
+            if ((e.key !== 'Escape' && e.key !== 'Enter') || e.target !== document.body || !this.modal.open ||
                 document.querySelector('dialog[open]:not(#pmx-window)')) return;
             e.stopPropagation();
-            escapeKey(e, () => this.close());
+            if (e.key === 'Escape') escapeKey(e, () => this.close());
         }, { capture: true, signal });
         let ready = false;
         let pending: File | undefined;
@@ -275,13 +334,28 @@ export class Library {
                 this.refreshActions?.();
             }
         };
-        const listen = (event: string | undefined, callback: () => void) => {
+        const listen = (event: string | undefined, callback: (data?: unknown) => void) => {
             if (!event || !eventSource?.on || !eventSource.removeListener) return;
             eventSource.on(event, callback);
             signal.addEventListener('abort', () => eventSource.removeListener(event, callback), { once: true });
         };
         listen(eventTypes?.PERSONA_CHANGED, refresh);
         listen(eventTypes?.PERSONA_DELETED, refresh);
+        // 原版在上传头像后才发创建通知。若提前看过这张副本，附注和立绘刚刚补齐。
+        // 只更新仍在查看的同一条记录，输入中、保存中或有子窗口时不替换控件。
+        listen(eventTypes?.PERSONA_CREATED, data => {
+            const copy = data as { avatarId?: string; duplicatedFromAvatarId?: string } | undefined;
+            if (!copy?.duplicatedFromAvatarId || copy.avatarId !== this.form.id || !ready || signal.aborted ||
+                !this.modal.open || this.dirty || this.loading || this.modal.querySelector('dialog[open]') ||
+                document.activeElement?.matches('input,textarea') || replaced(this.form.base)) return;
+            const items = list(), found = items.find(row => row.id === copy.avatarId);
+            if (!found) return;
+            const expanded = this.form.notesOpen;
+            this.items = items;
+            loadItem(this, found);
+            if (expanded) this.form.notesOpen = true;
+            this.redrawDetails();
+        });
         // 沿用当前人设时，自动上锁只发锁事件。通知只含锁类型，重新核对当前页和已打开的菜单。
         let metadata = chatMetadata, chatLock = metadata?.persona, fallback = powerUserSettings.default_persona;
         const refreshLocks = (ctx = api()) => {
@@ -300,7 +374,7 @@ export class Library {
         });
         await refresh();
         if (signal.aborted || !this.modal.open) return;
-        this.form = draft(this.items.find(i => i.id === this.active) ?? this.items[0]);
+        loadItem(this, this.items.find(i => i.id === this.active) ?? this.items[0]);
         this.draw();
         if (collidesWithName(api().chatMetadata?.persona, this.active)) this.note(this.tr('avatarCollision'), true);
         ready = true;
@@ -315,6 +389,21 @@ export class Library {
         this.alert.classList.toggle('pmx-bad', error);
         this.alert.hidden = false;
         if (duration) this.timer = window.setTimeout(() => { this.alert.hidden = true; }, duration);
+    }
+
+    private clearNotice() {
+        clearTimeout(this.timer);
+        delete this.failedImport;
+        this.alert.hidden = true;
+        this.alert.textContent = '';
+        this.alert.classList.remove('pmx-bad');
+    }
+
+    private leaveDraft() {
+        this.clearNotice();
+        this.releasePending?.();
+        delete this.releasePending;
+        this.releasePhoto();
     }
 
     private async read<T>(load: (signal: AbortSignal) => Promise<T>) {
@@ -347,11 +436,7 @@ export class Library {
         const release = mode === 'save' ? protectSave(this.abort.signal) : undefined;
         try {
             const result = await action();
-            if (importing && this.failedImport === importing) {
-                clearTimeout(this.timer);
-                this.alert.hidden = true;
-                delete this.failedImport;
-            }
+            if (importing && this.failedImport === importing) this.clearNotice();
             return result;
         }
         catch (reason) {
@@ -444,31 +529,40 @@ export class Library {
         }
     }
 
+    // 换语言或补齐副本资料时，正文和展开的注释都要保留选区及滚动位置。
+    private redrawDetails() {
+        const top = this.panel.querySelector('.pmx-scroll')?.scrollTop;
+        const advanced = this.panel.querySelector<HTMLDetailsElement>('.pmx-advanced')?.open;
+        const positions = Array.from(this.panel.querySelectorAll('textarea'), area => ({
+            id: area.id, start: area.selectionStart, end: area.selectionEnd, direction: area.selectionDirection, top: area.scrollTop,
+        }));
+        this.draw(true);
+        if (advanced) this.panel.querySelector('.pmx-advanced')?.setAttribute('open', '');
+        for (const pos of positions) {
+            if (!pos.id) continue;
+            const field = this.panel.querySelector<HTMLTextAreaElement>('#' + pos.id);
+            if (field) {
+                field.setSelectionRange(pos.start, pos.end, pos.direction);
+                field.scrollTop = pos.top;
+            }
+        }
+        if (top) this.panel.querySelector('.pmx-scroll')?.scrollTo(0, top);
+    }
+
     async chooseLanguage(choice: string) {
         if (!this.alert.hidden && (this.alert.textContent === this.tr('langFail') || this.alert.textContent === this.tr('langTemporary'))) {
-            clearTimeout(this.timer);
-            this.alert.hidden = true;
+            this.clearNotice();
         }
         await this.task(async () => {
             const previous = this.language;
             const saved = await this.words.choose(choice, api().getCurrentLocale() || navigator.language, this.abort.signal);
             if (this.abort.signal.aborted) return;
             if (previous !== this.language) {
-                const top = this.panel.querySelector('.pmx-scroll')?.scrollTop;
-                const body = this.panel.querySelector<HTMLTextAreaElement>('#pmx-description');
-                const bodyTop = body?.scrollTop ?? 0;
-                const advanced = this.panel.querySelector<HTMLDetailsElement>('.pmx-advanced')?.open;
                 this.refreshButtons();
-                this.draw(true);
-                if (advanced) this.panel.querySelector('.pmx-advanced')?.setAttribute('open', '');
-                const next = this.panel.querySelector<HTMLTextAreaElement>('#pmx-description');
-                if (body && next) {
-                    next.setSelectionRange(body.selectionStart, body.selectionEnd, body.selectionDirection);
-                    next.scrollTop = bodyTop;
-                }
-                if (top) this.panel.querySelector('.pmx-scroll')?.scrollTo(0, top);
+                this.redrawDetails();
             }
             if (!saved) this.note(this.tr('langTemporary'), true);
+            else if (this.form.settingsPending) this.note(this.tr('settingsPending'), true, 0);
         });
         this.panel.querySelector<HTMLButtonElement>('.pmx-lang')?.focus({ preventScroll: true });
     }
@@ -535,36 +629,39 @@ export class Library {
         if (this.dirty) { this.note(this.tr('saveFirst'), true); return; }
         if (this.form.id !== id || !this.fresh(this.form.base)) return;
         void this.task(async () => {
-            let target: string | undefined;
+            let target: string | undefined, copied: Item | undefined;
             let retry: Retry | undefined;
             if (action === 'copy') {
                 const receipt: CopyReceipt = {};
                 target = await duplicate(id, receipt);
-                const copy = receipt.created ?? getItem(target);
-                if (!copy || replaced(copy) || replaced(this.form.base)) throw new Error('conflict');
-                linkArtwork(target, artwork(id));
+                copied = receipt.created ?? getItem(target);
+                if (!copied || replaced(copied) || replaced(this.form.base)) throw new Error('conflict');
+                inheritArtwork(target, id);
                 if (this.abort.signal.aborted) return;
                 if (receipt.photo) {
-                    const url = URL.createObjectURL(receipt.photo);
-                    try { await confirmAvatar(target, url, receipt.photo); }
-                    catch { retry = receipt.photo; }
-                    finally { URL.revokeObjectURL(url); }
+                    if (!await matchesUpload(target, { image: receipt.photo, card: true })) retry = receipt.photo;
                 }
                 if (this.abort.signal.aborted) return;
                 const incomplete = !!receipt.lateFailure && !receipt.photo;
-                if (!retry && !await waitForSave(this)) retry = incomplete ? 'copyWithoutAvatar' : 'settings';
+                if (!retry && !await waitForSave(this, target)) retry = {
+                    kind: incomplete ? 'copyWithoutAvatar' : 'settings',
+                    ...(receipt.photo && { avatar: { image: receipt.photo, card: true } }),
+                };
                 if (this.abort.signal.aborted) return;
-                if (replaced(copy) || !hasItem(target)) throw new Error('conflict');
                 if (!retry) this.note(this.tr(incomplete ? 'copyPending' : 'savedCopy'), incomplete);
             } else {
                 if (!await remove(id)) return;
+                this.clearNotice();
                 this.favorite.delete(id);
                 linkArtwork(id);
                 // 宿主可能已经发过删除事件。只在旧版本没有通知时补一次清理。
                 forgetFavorite(id);
             }
+            const active = await current().catch(() => '');
+            if (this.abort.signal.aborted) return;
+            if (copied && (replaced(copied) || !hasItem(copied.id))) throw new Error('conflict');
             this.mobileDetail = true;
-            await showSaved(this, target, false, retry);
+            showSaved(this, active, target, false, retry);
         }, action === 'copy' ? 'save' : undefined);
     }
 
@@ -587,7 +684,12 @@ export class Library {
 
     guard(action: () => void) {
         if (this.loading) return;
-        if (this.dirty) this.confirm(this.tr('discard'), this.tr('discardYes'), action);
+        // 超时只说明还没有回执，已提交的内容仍在酒馆内存中。不能把离开说成撤销。
+        if (this.form.settingsPending) this.confirm(this.tr('leavePending'), this.tr('leaveAnyway'), () => {
+            this.clearNotice();
+            action();
+        });
+        else if (this.dirty) this.confirm(this.tr('discard'), this.tr('discardYes'), action);
         else action();
     }
 
@@ -596,8 +698,12 @@ export class Library {
         this.guard(() => this.modal.close());
     }
     releasePhoto() {
-        if (this.form.preview) URL.revokeObjectURL(this.form.preview);
-        if (this.form.art) URL.revokeObjectURL(this.form.art.url);
+        // 保存并使用会紧接着关窗。交还地址时同时清掉引用，关窗清理不再重复释放。
+        const f = this.form;
+        if (f.preview) URL.revokeObjectURL(f.preview);
+        if (f.art?.url && f.art.url !== f.preview) URL.revokeObjectURL(f.art.url);
+        f.preview = '';
+        if (f.art) f.art.url = '';
     }
 
     fresh(item?: Item) {
@@ -614,7 +720,7 @@ export class Library {
         this.items = list();
         this.favorite.clear();
         for (const id of favoriteIds()) this.favorite.add(id);
-        if (!this.dirty) this.form = draft(this.items.find(row => row.id === this.form.id) ?? this.items[0]);
+        if (!this.dirty) loadItem(this, this.items.find(row => row.id === this.form.id) ?? this.items[0]);
         this.draw(true);
     }
 
@@ -622,28 +728,34 @@ export class Library {
         const go = () => {
             if (item && !this.fresh(item)) return;
             const hadArt = !!this.form.art;
-            this.releasePhoto();
-            this.form = draft(item);
-            this.dirty = false;
+            this.leaveDraft();
+            loadItem(this, item);
             this.mobileDetail = true;
             if (hadArt) this.draw(true);
             else this.updateEditor();
             focusPane(this, this.editor?.root);
         };
         if (item && this.form.id === item.id) {
-            if (this.dirty || this.fresh(item)) this.resumeDraft();
+            if (this.dirty || this.fresh(this.form.base)) this.resumeDraft();
         }
         else this.guard(go);
     }
 
-    switchTo(item: Item) {
+    switchTo(target: Item) {
+        // 草稿撤回时列表可能已经刷新，两处切换按钮都要核对用户正在看的详情。
+        const item = target.id === this.form.id ? this.form.base : target;
         const sameChat = stillSameChat();
         this.guard(() => void this.task(async () => {
             if (!this.fresh(item)) return;
             try {
                 const active = await current();
                 if (!sameChat()) throw new Error('staleAction');
-                if (item.id !== active) await activate(item.id, sameChat);
+                if (item.id === active) {
+                    if (!this.fresh(item)) return;
+                } else await activate(item.id, () => {
+                    if (!this.fresh(item)) throw new Error('stalePersona');
+                    return sameChat();
+                });
             } catch (error) {
                 this.active = await current().catch(() => '');
                 if (!this.abort.signal.aborted) this.draw(true);
@@ -680,18 +792,24 @@ export class Library {
                 (!source.profile.body.trim() || source.profile.body.length + source.personality.length + 2 <= 256000);
             const body = selectText(source, withPersonality, true);
             const hadArt = !!this.form.art;
-            this.releasePhoto();
-            this.form = {
+            const next: Draft = {
                 ...draft(), source, extractedBody: body, withPersonality, user: { ...copyProfile(source.profile), body },
                 ...(fromAvatar ? { fromAvatar } : {}),
                 photo: result.png, preview: URL.createObjectURL(result.png),
             };
             if (result.artwork) {
                 const { image, preview, width, height, crop } = result.artwork;
-                this.form.art = {
-                    source: { image, preview, width, height, format: 'png' }, crop, url: URL.createObjectURL(preview),
-                };
+                try {
+                    next.art = {
+                        source: { image, preview, width, height, format: 'png' }, crop, url: URL.createObjectURL(preview),
+                    };
+                } catch (error) {
+                    URL.revokeObjectURL(next.preview);
+                    throw error;
+                }
             }
+            this.leaveDraft();
+            this.form = next;
             if (source.book) this.form.book = source.book;
             this.dirty = true;
             this.mobileDetail = true;
@@ -724,6 +842,7 @@ export class Library {
         const { source, picker } = data;
         const url = URL.createObjectURL(source.preview);
         let preview: string | undefined;
+        let adopted = false;
         try {
             const crop = await picker.chooseCrop(this, { url, width: source.width, height: source.height },
                 file ? undefined : form.art?.crop ?? existing?.crop);
@@ -745,17 +864,19 @@ export class Library {
                         this.releasePhoto();
                         delete form.art;
                         form.photo = null;
-                        form.preview = '';
                         this.dirty = draftChanged(form);
                         this.draw(true);
                     }
                     return;
                 }
-                this.releasePhoto();
-                if (fresh) this.form = draft();
+                if (fresh) {
+                    this.leaveDraft();
+                    this.form = draft();
+                } else this.releasePhoto();
                 this.form.art = { source, crop, url };
                 this.form.photo = png;
                 this.form.preview = preview!;
+                adopted = true;
                 this.dirty = true;
                 this.mobileDetail = true;
                 this.draw(true);
@@ -763,8 +884,10 @@ export class Library {
         } catch (e) {
             if (!this.abort.signal.aborted) this.note(this.words.readable(e), true);
         } finally {
-            if (preview && this.form.preview !== preview) URL.revokeObjectURL(preview);
-            if (this.form.art?.url !== url) URL.revokeObjectURL(url);
+            if (!adopted) {
+                if (preview) URL.revokeObjectURL(preview);
+                URL.revokeObjectURL(url);
+            }
         }
     }
 
@@ -800,6 +923,7 @@ export class Library {
         pop.append(box, bar);
         const clean = () => {
             this.abort.signal.removeEventListener('abort', clean);
+            pop.removeEventListener('close', clean);
             if (url) URL.revokeObjectURL(url);
         };
         this.abort.signal.addEventListener('abort', clean, { once: true });
@@ -840,24 +964,27 @@ export class Library {
     save(use: boolean) {
         void this.task(async () => {
             const f = this.form;
-            validatePerson(f.user);
+            const info = validatePerson(f.user);
             // 刷新卡册只更新列表。判断改过哪些字段要以打开草稿时的版本为准。
             const base = f.id ? f.base : undefined;
             if (f.id && base?.id !== f.id) throw new Error('missing');
             if (f.id && replaced(f.base)) throw new Error('conflict');
+            if (f.id) guardRestore(api(), f.id);
             const first = f.firstAfterEmpty || (!f.id && !Object.keys(api().powerUserSettings.personas).length);
             const sameChat = use || first ? stillSameChat() : undefined;
             const refreshing = Boolean((f.book && f.embed) || f.pendingWorld);
             let id: string;
             let written: string | undefined;
+            let pendingBook: BookTicket | undefined;
             const receipt: SaveReceipt = {};
-            const stillSaved = () => {
+            let edits: ReturnType<typeof submittedEdits>;
+            const stillSaved = (forUse = false) => {
                 const record = base ?? receipt.created;
                 if (!record) return true;
                 if (replaced(record) || !hasItem(record.id)) return false;
-                if (base && !f.creationConflict) return true;
+                if (base && !f.creationConflict && !written) return true;
                 const live = getItem(record.id);
-                return !!live && matchesCreation(live, f.user, f.world);
+                return !!live && (written ? edits.matches(live, forUse) : matchesCreation(live, f.user, f.world));
             };
             const verifySaved = () => { if (!stillSaved()) throw new Error('conflict'); };
             const keepConflict = () => {
@@ -873,7 +1000,24 @@ export class Library {
                 throw new Error('conflict');
             };
             if (f.creationConflict) verifySaved();
+            const previous = f.settingsPending;
+            const avatar: UploadedAvatar | undefined = f.photo ? { image: f.photo, card: !f.art } : previous?.avatar;
+            let watch: ReturnType<typeof watchUpload>, checked = 0;
+            const changed = (id: string) => (watch?.revision ?? 0) !== checked || this.overwrittenAvatar === id;
+            const recheck = async (id: string) => {
+                checked = watch?.revision ?? 0;
+                if (this.overwrittenAvatar === id) this.overwrittenAvatar = '';
+                return !!avatar && await matchesUpload(id, avatar) && !changed(id);
+            };
             try {
+                // 先核对上次已传的图，再决定是否写新书或补交设置。手动另选图片才允许换图。
+                if (f.id && !f.photo && avatar) {
+                    watch = watchUpload(f.id, this.abort.signal);
+                    const matches = await recheck(f.id);
+                    if (this.abort.signal.aborted) return;
+                    verifySaved();
+                    if (!matches) throw new Error('avatarReview');
+                }
                 if (f.book && f.embed) {
                     const incoming = f.swap && f.source?.book === f.book ? orientBook(f.book, turn) : f.book;
                     const ticket = f.ticket ??= bookTicket(incoming.name);
@@ -887,15 +1031,21 @@ export class Library {
                         delete f.book;
                         if (f.source) delete f.source.book;
                     }, ticket);
-                } else if (f.pendingWorld?.name === f.world) {
+                } else if (f.pendingWorld?.name === f.world && f.pendingWorld !== previous?.book) {
                     await confirmBook(f.pendingWorld);
                 }
+                // 刚导入第二本书后若又选回上次待确认的书，仍需核对第一本的内容。
+                pendingBook = f.pendingWorld?.name === f.world ? f.pendingWorld :
+                    previous?.book?.name === f.world ? previous.book : undefined;
+                // 新建、复制的第一次提交包含全部原生字段。
+                const partial = !f.creationConflict && (!f.settingsPending || f.settingsPending.fields);
+                edits = submittedEdits(partial ? base : undefined, f.user, f.world, info, f.settingsPending?.fields);
                 id = await storeWithArtwork(f.art, async () => {
                     const missing = f.retryDefault && f.id && !f.photo && !await avatarExists(f.id);
                     const photo = missing ? await fetchImage('/img/user-default.png', AbortSignal.timeout(10000), 'photoFail') : f.photo;
-                    const pending = f.pendingWorld?.name === f.world ? f.pendingWorld : undefined;
-                    if (!pending && f.world && f.world !== f.base.world) await checkBinding(f.world);
-                    written = await storePerson(f.id, f.user, f.world, photo, base, receipt, pending);
+                    // 已绑定的新书由 storePerson 在提交前直接回读，比对原件。不再刷新目录或重复发写书通知。
+                    if (!pendingBook && f.world && (f.world !== f.base.world || previous?.fields?.has('lorebook'))) await checkBinding(f.world);
+                    written = await storePerson(f.id, f.user, f.world, photo, base, receipt, pendingBook);
                     if (missing && !await avatarExists(written)) throw new Error('defaultPending');
                     if (f.photo) {
                         const verify = () => confirmAvatar(written!, f.preview, f.art ? undefined : f.photo!);
@@ -913,11 +1063,21 @@ export class Library {
                             await storePerson(written, live.user, live.world, f.photo, live, receipt);
                             await verify();
                         }
+                        watch = watchUpload(written, this.abort.signal);
+                        if (base) noteAvatarOverwrite(written);
                     }
                     return written;
                 }, verifySaved);
                 verifySaved();
+                // 读书或更新字段的过程中也可能换图。重试发现变化时，不发设置确认，也不切换身份。
+                if (previous?.avatar && !f.photo && changed(id)) {
+                    const matches = await recheck(id);
+                    if (this.abort.signal.aborted) return;
+                    verifySaved();
+                    if (!matches) throw new Error('avatarReview');
+                }
             } catch (e) {
+                watch?.stop();
                 written ??= receipt.id;
                 if (!stillSaved() || (!written && receipt.created)) keepConflict();
                 if (written) {
@@ -942,44 +1102,86 @@ export class Library {
                 } else if (refreshing) this.updateEditor();
                 throw e;
             }
-            let switched = false;
-            let retry: Retry | undefined;
             // 断网复制时可能连原头像也读不到。只对这类副本补查，设置保存成功不代表头像已存在。
             let incompleteCopy = false;
-            if (f.settingsPending === 'copyWithoutAvatar' && !f.photo) {
+            if (f.settingsPending?.kind === 'copyWithoutAvatar' && !f.photo) {
                 incompleteCopy = !await avatarExists(id).catch(() => false);
                 if (this.abort.signal.aborted) return;
                 verifySaved();
                 if (incompleteCopy) use = false;
             }
+            // 删空卡册时酒馆仍保留旧头像，而 persona-get 会把第一张新卡当成当前身份。
+            let switchError: unknown, confirmed: boolean, active: string;
             try {
-                // 删空卡册时酒馆仍保留旧头像，而 persona-get 会把第一张新卡当成当前身份。
                 if (use || (first && Object.keys(api().powerUserSettings.personas).length === 1)) {
-                    await activate(id, () => stillSaved() && !!sameChat?.());
+                    try {
+                        await activate(id, () => {
+                            if (!stillSaved(true)) throw new Error('reviewChanges');
+                            return !!sameChat?.();
+                        });
+                    } catch (error) {
+                        if (!stillSaved()) keepConflict();
+                        switchError = error;
+                    }
                 }
-                if (!await waitForSave(this)) {
-                    retry = incompleteCopy ? 'copyWithoutAvatar' : 'settings';
-                    return;
-                }
-                if (use) {
-                    verifySaved();
-                    switched = true;
-                    this.modal.close();
+                // 即使切换聊天使身份切换中止，资料仍已提交，保留同一张卡的等待和重试。
+                confirmed = await waitForSave(this, id);
+                if (this.abort.signal.aborted) return;
+                active = confirmed && use && !switchError && stillSaved(true) ? id : await current().catch(() => '');
+                if (this.abort.signal.aborted) return;
+                if (confirmed && avatar && changed(id)) {
+                    if (!await recheck(id)) switchError ??= new Error('avatarReview');
+                    if (this.abort.signal.aborted) return;
                 }
             } finally {
-                // 切换前还有一次异步目标查询。确认期间发生冲突时不能丢掉输入。
-                if (!switched && !stillSaved()) keepConflict();
-                this.releasePhoto();
+                watch?.stop();
+            }
+            // 切换之后、回执之前也可能有其他编辑。保留最新详情，不能把别处的修改藏在已关闭的窗口后面。
+            if (confirmed && use && !switchError && !stillSaved(true)) switchError = new Error('reviewChanges');
+            const close = confirmed && use && !switchError;
+            // 最后的异步查询也可能触发其他扩展的更新。核对、放下草稿和重绘要在同一轮完成。
+            if (!stillSaved()) keepConflict();
+            const record = owner(id);
+            if (confirmed && record) pendingSaves.delete(record);
+            this.releasePhoto();
+            if (close) {
                 this.dirty = false;
-                if (!switched && !this.abort.signal.aborted) await showSaved(this, id, !!base, retry);
+                this.modal.close();
+                return;
             }
-            if (!use && !this.abort.signal.aborted) {
-                if (incompleteCopy) this.note(this.tr('copyPending'), true);
-                else if (receipt.lateFailure) this.note(this.tr('nativeRefreshFailed'), true);
-                else if (this.form.id === id) this.note(this.tr('saved') + ' · ' + this.form.user.name);
-                else this.note(this.tr('missing'), true);
-            }
+            showSaved(this, active, id, !!base, confirmed ? undefined : {
+                kind: incompleteCopy ? 'copyWithoutAvatar' : 'settings', fields: edits.keys,
+                ...(pendingBook && { book: pendingBook }),
+                ...(avatar && { avatar }),
+            });
+            if (!confirmed) return;
+            if (switchError) throw switchError;
+            if (incompleteCopy) this.note(this.tr('copyPending'), true);
+            else if (receipt.lateFailure) this.note(this.tr('nativeRefreshFailed'), true);
+            else if (this.form.id === id) this.note(this.tr('saved') + ' · ' + this.form.user.name);
+            else this.note(this.tr('missing'), true);
         }, 'save');
+    }
+
+    reviewRestored() {
+        if (this.dirty) { this.note(this.tr('saveFirst'), true); return; }
+        const { id, base } = this.form;
+        if (!id || !this.fresh(base)) return;
+        try {
+            const accept = reviewRestore(api(), id);
+            const detail = make('div', 'pmx-stack pmx-review');
+            detail.append(make('p', 'pmx-warning', this.tr('reviewRestoreHint')),
+                make('h4', 'pmx-person-heading', base.user.name + ' · ' + id));
+            if (base.user.title) detail.append(make('p', '', base.user.title));
+            detail.append(make('p', 'pmx-read', base.user.body || this.tr('placeholder')));
+            if (base.world) detail.append(make('p', 'pmx-muted', base.world));
+            this.confirm(this.tr('reviewRestore'), this.tr('restoreReviewed'), () => void this.task(async () => {
+                if (this.dirty || this.form.id !== id || !this.fresh(base)) return;
+                accept();
+                this.refreshSaved();
+                this.note(this.tr('restoreReviewedDone'));
+            }), detail);
+        } catch (error) { this.note(this.words.readable(error), true); }
     }
 
     export() {
@@ -992,6 +1194,9 @@ export class Library {
         }
         if (!this.fresh(selected)) return;
         const host = api();
+        try { guardRestore(host, id); }
+        catch (error) { this.note(this.words.readable(error), true); return; }
+        if (isRestoreConflict(host, id)) { this.note(this.tr('restoreConflict'), true); return; }
         const original = artwork(id);
         const art = original && { ...original, crop: { ...original.crop } };
         const pop = this.popup(this.tr('dual') + ' · ' + user.name, 'pmx-export');
@@ -1011,6 +1216,7 @@ export class Library {
             pop.removeEventListener('close', stopWatching);
         };
         const verifyArtwork = () => {
+            if (isRestoreConflict(api(), id)) throw new Error('restoreConflict');
             const overwritten = !art && this.overwrittenAvatar === id;
             if (!overwritten && !portraitChanged && sameArt(art, artwork(id))) return;
             if (overwritten) this.overwrittenAvatar = '';
