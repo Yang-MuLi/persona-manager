@@ -57,6 +57,9 @@ function scanDepth(x: unknown) {
 }
 // 酒馆先按真值登记黏性和冷却，再按数字计算到期轮次。命令写的 "0" 会登记，数值框写的 0 不会。
 function timedEffect(x: unknown) {
+    if (x === 0) return 0;
+    // 只认尾数全零的负零写法，避免把负时长（包括转成数值后下溢的负数）也登记为零。
+    if (typeof x === 'string' && /^-(?:0{1,16}(?:\.0*)?|\.0+)(?:[eE][+-]?\d+)?$/.test(x.trim())) return '0';
     const value = commandNumber(x);
     return value === 0 && typeof x === 'string' ? '0' : value;
 }
@@ -210,6 +213,12 @@ function originalEntries(original: Row, live: Row) {
     return metadata;
 }
 
+// 酒馆和管理器导出的角色书都有标准关键词数组和插入位置。残缺的外来选项仍按原规则过滤负值。
+function hasCardScanFields(e: Row) {
+    return (e.position === 'before_char' || e.position === 'after_char') &&
+        Array.isArray(e.keys) && e.keys.every(word => typeof word === 'string');
+}
+
 function normalizeEntry(e: Row, id: number, native: boolean, original?: Row) {
     if (typeof e.content !== 'string') throw new Error('badBook');
     const source = native ? e : e.extensions == null ? null : row(e.extensions);
@@ -221,8 +230,10 @@ function normalizeEntry(e: Row, id: number, native: boolean, original?: Row) {
             const v = read(value);
             if (v !== undefined) extensions[field] = v;
             else if (typeof value === 'number' && value < 0 && value >= -Number.MAX_SAFE_INTEGER) {
-                // 原生扫描器遇到负深度即停止。省略会继承全局深度，反而让关键词命中。
-                if (native && field === 'scan_depth') extensions.scan_depth = 0;
+                // 负扫描深度会立即停扫，省略则继承全局深度。负递归等级仍要等到递归，并按数值排序。
+                if ((field === 'scan_depth' || field === 'delay_until_recursion') && (native || hasCardScanFields(e))) {
+                    extensions[field] = field === 'scan_depth' ? 0 : value;
+                }
                 // 原生编辑器允许负注入深度。卡片往返都要保留它，改成 0 或默认 4 都会插入正文。
                 if (field === 'depth' && source.position === 4) extensions.depth = value;
             }

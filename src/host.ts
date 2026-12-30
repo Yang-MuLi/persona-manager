@@ -1,4 +1,4 @@
-import { confirmWrite } from './saves.js';
+import { confirmWrite, type SaveTarget } from './saves.js';
 import { normalizeBook, prepareNativeEntries, uniqueBook, type Book } from './lore.js';
 import { chatTarget, clearExtras, confirmSelection, connectedIds, connectionTarget, ensureDescription, guardRestore, isRestoreConflict, matchesInjection, matchesSelection, noteMatchingRows, readAvatar,
     reconcileOwners, selectedAvatar, unconfirmedSelection, verifyOwner } from './connections.js';
@@ -123,8 +123,8 @@ export function personaModule() {
     return import('/scripts/personas.js' as string);
 }
 
-export function confirmSettings(id: string, signal: AbortSignal, waiting: () => void) {
-    return confirmWrite(api(), id, signal, waiting, () => client
+export function confirmSettings(target: SaveTarget, signal: AbortSignal, waiting: () => void) {
+    return confirmWrite(api(), target, signal, waiting, () => client
         ? client.settings?.accountStorage
         : loadClient().then(host => host.settings?.accountStorage));
 }
@@ -355,6 +355,9 @@ export async function fetchImage(path: string, signal: AbortSignal, error: 'badP
     return new Response(bounded, { headers: { 'Content-Type': r.headers.get('content-type') ?? '' } }).blob();
 }
 
+// 原版会用整份头像列表补建缺失的人设。组合编辑提前确认后，旧列表也可能补回同账号的另一张卡。
+const pendingEditLists = new WeakMap<Context['powerUserSettings'], number>();
+
 // 参数以普通值传递，描述中的管道、宏和换行不会被当成一串 STscript 运行。
 async function invoke(name: 'get' | 'set' | 'update' | 'create' | 'delete' | 'duplicate' | 'lock', args: Record<string,string>, value = '') {
     const ctx = api(), command = ctx.SlashCommandParser?.commands?.['persona-' + name];
@@ -370,6 +373,7 @@ async function invoke(name: 'get' | 'set' | 'update' | 'create' | 'delete' | 'du
                 Object.keys(settings.personas).some(key => key !== target && settings.personas[key] === ctx.name1))) {
             throw new Error('avatarCollision');
         }
+        if (name === 'delete' && pendingEditLists.has(settings)) throw new Error('avatarListPending');
     }
     return command.callback(args, value);
 }
@@ -541,12 +545,15 @@ export async function duplicate(id: string, receipt: CopyReceipt = {}) {
     return copy;
 }
 export async function remove(id: string) {
+    const { powerUserSettings: settings, accountStorage: storage } = api();
+    const original = settings.persona_descriptions[id];
     await verifyTarget(id);
     // 保留酒馆自己的二次确认，取消时不删除也不重绘编辑状态。
     // 删除命令返回成功时，原版也可能没有找到下一张头像。先等真实切换事件，取消则还原。
-    const selected = await current(), ctx = api(), settings = ctx.powerUserSettings;
+    const selected = await current(), ctx = api();
+    if (ctx.powerUserSettings !== settings || ctx.accountStorage !== storage ||
+        settings.persona_descriptions[id] !== original) throw new Error('staleAction');
     guardRestore(ctx, id, 'delete');
-    const original = settings.persona_descriptions[id];
     if (selected === id) unconfirmedSelection.add(settings);
     let result: string, confirmed = false;
     try {
@@ -566,6 +573,8 @@ export async function remove(id: string) {
             unconfirmedSelection.delete(settings);
         }
     }
+    const after = api();
+    if (after.powerUserSettings !== settings || after.accountStorage !== storage) throw new Error('staleAction');
     if (result !== 'true' || hasItem(id)) {
         // 原生命令取消和头像不存在都返回 false。只对仍在册的记录复查，不代替用户删除设置。
         if (result === 'false' && hasItem(id) && validAvatar(id)) {
@@ -861,14 +870,20 @@ export async function avatarExists(id: string) {
 
 // 组合编辑要先等改名回调，再核对同字段冲突。两段命令都在实际更新之后才去刷新列表。
 // 用核对通过的 PERSONA_UPDATED 继续下一步，避免慢列表拆散一次保存。无通知时仍等命令结果。
-function editSignal(receipt: SaveReceipt) {
+function editSignal(settings: Context['powerUserSettings'], receipt: SaveReceipt) {
     let applied!: (id: string) => void;
     const committed = new Promise<string>(resolve => { applied = resolve; });
     return {
         applied,
         wait(operation: Promise<string>) {
-            // 写入通知早于列表刷新。刷新在等待保存时失败，仍要保留原有提示。
-            operation.catch(() => { receipt.lateFailure = true; });
+            // 通知可以放行保存和切换。两次列表可能逆序结束，按原生命令结算，途中冲突也不能提前解锁删除。
+            pendingEditLists.set(settings, (pendingEditLists.get(settings) ?? 0) + 1);
+            const done = () => {
+                const remaining = pendingEditLists.get(settings)! - 1;
+                if (remaining) pendingEditLists.set(settings, remaining);
+                else pendingEditLists.delete(settings);
+            };
+            operation.then(done, () => { receipt.lateFailure = true; done(); });
             return Promise.race([operation, committed]);
         },
     };
@@ -878,7 +893,7 @@ async function renameForEdit(host: Context, id: string, name: string, details: D
     const event = host.eventTypes?.PERSONA_UPDATED, source = host.eventSource;
     const rename = () => invoke('update', { persona: id, name });
     if (!event || !source?.on || !source.removeListener) return rename();
-    const signal = editSignal(receipt);
+    const signal = editSignal(host.powerUserSettings, receipt);
     const onUpdate = (target?: string) => {
         const state = host.powerUserSettings;
         if (target === id && state.personas[id] === name && state.persona_descriptions[id] === details) signal.applied(id);
@@ -1010,7 +1025,7 @@ export async function storePerson(id: string | null, profile: Profile, world: st
         if (info) writeInfo(target, info);
     };
     // 改名后的第二段也要与切换身份合并保存。上传头像仍等命令完成，同卡通知不能证明图片已上传。
-    const signal = id && receipt.renamed && !photo && changed ? editSignal(receipt) : undefined;
+    const signal = id && receipt.renamed && !photo && changed ? editSignal(host.powerUserSettings, receipt) : undefined;
     // 酒馆在更新事件前已排队保存，随后还会等待头像列表。趁同一轮防抖写入附注，避免旧请求晚到。
     const onWrite = (event: unknown) => {
         const data = event as { avatarId?: unknown; duplicatedFromAvatarId?: unknown; name?: unknown; description?: unknown; title?: unknown } | undefined;

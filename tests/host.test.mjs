@@ -457,6 +457,26 @@ test('a different owner occupying the ID when deletion finishes is not mistaken 
     await assert.rejects(toggleLock(first,'chat'), /missing/);
 });
 
+for (const change of ['owner', 'record', 'after confirmation']) {
+    test('delete does not follow a changed account or a replaced ID: ' + change, async t => {
+        const { host, on, calls } = setupInfo(t);
+        const original = host.powerUserSettings;
+        on('get', args => {
+            if (args.persona && change === 'owner') host.powerUserSettings = structuredClone(original);
+            if (args.persona && change === 'record') original.persona_descriptions[second] = { description: 'replacement' };
+            return args.persona ?? first;
+        });
+        on('delete', () => {
+            delete original.personas[second];
+            host.accountStorage = {};
+            return 'true';
+        });
+        await assert.rejects(remove(second), /staleAction/);
+        assert.equal(calls.filter(c => c.name === 'delete').length, change === 'after confirmation' ? 1 : 0);
+        assert.deepEqual(host.extensionSettings.personaManager.favorites, [second]);
+    });
+}
+
 test('cancelling or failing a delete leaves the original persona usable', async t => {
     const { state, on } = setupInfo(t);
     state.request = () => new Response('ok');
@@ -1910,6 +1930,134 @@ test('both committed edits and the requested identity precede the second slow li
         listRefresh.resolve();
         await ui.run;
     }
+});
+
+test('a stale split-edit avatar list cannot recreate a deleted persona after an early save', async t => {
+    const { EventEmitter } = await import('node:events');
+    const { host, on, calls } = setup(t);
+    host.eventSource = new EventEmitter();
+    Object.assign(host.eventTypes, { PERSONA_RENAMED:'renamed', PERSONA_UPDATED:'updated' });
+    const settings = host.powerUserSettings, item = list()[1];
+    const refresh = Promise.withResolvers();
+    on('update', async args => {
+        if (args.name) settings.personas[second] = args.name;
+        if (args.description) settings.persona_descriptions[second].description = args.description;
+        host.eventSource.emit('updated', second);
+        if (args.name) {
+            const avatars = Object.keys(settings.personas);
+            await refresh.promise;
+            // SillyTavern 1.20.2 getUserAvatars(true) calls addMissingPersonas with the old response.
+            for (const id of avatars) if (!settings.personas[id]) settings.personas[id] = '[Unnamed Persona]';
+        }
+        return second;
+    });
+    on('delete', ({ persona }) => {
+        delete settings.personas[persona];
+        delete settings.persona_descriptions[persona];
+        return 'true';
+    });
+    assert.equal(await storePerson(second, { ...item.user, name:'Cloud', body:'fresh' }, '', null, item), second);
+    const outcome = await remove(second).catch(e => e.message);
+    refresh.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settings.personas[second], 'Cloud');
+    assert.equal(settings.persona_descriptions[second].description, 'fresh');
+    assert.equal(outcome, 'avatarListPending');
+    assert.equal(calls.filter(c => c.name === 'delete').length, 0);
+    assert.equal(await remove(second), true);
+    assert.equal(Object.hasOwn(settings.personas, second), false);
+});
+
+test('split-edit avatar lists protect other cards until both settle, even after a failed refresh', async t => {
+    const { EventEmitter } = await import('node:events');
+    const { host, on, state } = setup(t);
+    state.request = () => new Response(null);
+    host.eventSource = new EventEmitter();
+    Object.assign(host.eventTypes, { PERSONA_RENAMED:'renamed', PERSONA_UPDATED:'updated' });
+    const settings = host.powerUserSettings, item = list()[1], receipt = {};
+    const rename = Promise.withResolvers(), body = Promise.withResolvers();
+    on('update', async args => {
+        if (args.name) settings.personas[second] = args.name;
+        if (args.description) settings.persona_descriptions[second].description = args.description;
+        host.eventSource.emit('updated', second);
+        await (args.name ? rename : body).promise;
+        return second;
+    });
+    const prompts = t.mock.fn(() => 'false');
+    on('delete', prompts);
+    assert.equal(await storePerson(second, { ...item.user, name:'Lake', body:'new' }, '', null, item, receipt), second);
+    await assert.rejects(remove(first), /avatarListPending/);
+    assert.equal(await current(), first);
+    rename.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    // A new, fast edit in the same account must neither wait for nor release the older request.
+    on('update', args => {
+        if (args.name) settings.personas[second] = args.name;
+        if (args.description) settings.persona_descriptions[second].description = args.description;
+        host.eventSource.emit('updated', second);
+        return second;
+    });
+    const latest = list()[1];
+    await storePerson(second, { ...latest.user, name:'Wave', body:'latest' }, '', null, latest);
+    await assert.rejects(remove(first), /avatarListPending/);
+    assert.equal(prompts.mock.callCount(), 0);
+    host.powerUserSettings = structuredClone(settings);
+    assert.equal(await remove(first), false);
+    host.powerUserSettings = settings;
+    body.reject(new Error('list offline'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(receipt.lateFailure, true);
+    assert.equal(await remove(first), false);
+    assert.equal(prompts.mock.callCount(), 2);
+});
+
+test('a split edit stopped by a field conflict still has an outstanding rename refresh', async t => {
+    const { EventEmitter } = await import('node:events');
+    const { host, state, on } = setup(t);
+    host.eventSource = new EventEmitter();
+    Object.assign(host.eventTypes, { PERSONA_RENAMED:'renamed', PERSONA_UPDATED:'updated' });
+    const settings = host.powerUserSettings, item = list()[1], refresh = Promise.withResolvers();
+    on('update', async args => {
+        settings.personas[second] = args.name;
+        settings.persona_descriptions[second].description = 'other editor';
+        host.eventSource.emit('updated', second);
+        await refresh.promise;
+        return second;
+    });
+    state.request = () => new Response(null);
+    on('delete', () => 'false');
+    await assert.rejects(storePerson(second, { ...item.user, name:'Cloud', body:'draft' }, '', null, item), /conflict/);
+    await assert.rejects(remove(second), /avatarListPending/);
+    refresh.resolve();
+    assert.equal(await remove(second), false);
+    assert.equal(settings.persona_descriptions[second].description, 'other editor');
+});
+
+test('a host without update events still waits for both split commands and allows cancellation', async t => {
+    const { host, state, on } = setup(t);
+    host.eventTypes.PERSONA_RENAMED = 'renamed';
+    const item = list()[1], settings = host.powerUserSettings;
+    const rename = Promise.withResolvers(), body = Promise.withResolvers();
+    on('update', async args => {
+        if (args.name) settings.personas[second] = args.name;
+        if (args.description) settings.persona_descriptions[second].description = args.description;
+        await (args.name ? rename : body).promise;
+        return second;
+    });
+    let complete = false;
+    const edit = storePerson(second, { ...item.user, name:'Cloud', body:'fresh' }, '', null, item)
+        .then(id => { complete = true; return id; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settings.persona_descriptions[second].description, 'Two');
+    rename.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settings.persona_descriptions[second].description, 'fresh');
+    assert.equal(complete, false);
+    body.resolve();
+    assert.equal(await edit, second);
+    state.request = () => new Response(null);
+    on('delete', () => 'false');
+    assert.equal(await remove(second), false);
 });
 
 test('a failed list refresh after a confirmed split edit is still reported', async t => {

@@ -2,6 +2,7 @@ import { activate, api, avatarExists, bindNewBook, bookTicket, checkBinding, col
     getItem, hasItem, list, loadPortrait, matchesCreation, noteAvatarOverwrite, submittedEdits, portrait, replaced, type BookTicket, type CopyReceipt, type SaveReceipt,
     preferences, readBook, remove, sameProfile, stillBound, storePerson, toggleLock, validatePerson, viewPrefs, type Item, type Lock } from './host.js';
 import { button, downloadFile, make } from './dom.js';
+import type { SaveTarget } from './saves.js';
 import { guardRestore, isRestoreConflict, onChatReady, reviewRestore, stillSameChat } from './connections.js';
 import { artUrl, artwork, avatarMatches, confirmAvatar, exportArt, inheritArtwork, linkArtwork, prepareSource, readArtwork, sameArt, storeWithArtwork, type DraftArt } from './art.js';
 import { boundedRead, work } from './jobs.js';
@@ -126,8 +127,8 @@ function protectSave(signal: AbortSignal, active?: () => boolean) {
     return release;
 }
 
-function waitForSave(s: Library, id: string) {
-    return confirmSettings(id, s.abort.signal, () => s.note(s.tr('savingSettings'), false, 0));
+function waitForSave(s: Library, target: SaveTarget) {
+    return confirmSettings(target, s.abort.signal, () => s.note(s.tr('savingSettings'), false, 0));
 }
 
 // 头像已经传过了。只临时生成核对用的地址，不放回可上传的 photo 字段，避免重试覆盖新图。
@@ -631,6 +632,7 @@ export class Library {
         void this.task(async () => {
             let target: string | undefined, copied: Item | undefined;
             let retry: Retry | undefined;
+            let unconfirmed = false;
             if (action === 'copy') {
                 const receipt: CopyReceipt = {};
                 target = await duplicate(id, receipt);
@@ -656,22 +658,57 @@ export class Library {
                 linkArtwork(id);
                 // 宿主可能已经发过删除事件。只在旧版本没有通知时补一次清理。
                 forgetFavorite(id);
+                unconfirmed = !await this.saveRemoval(id);
+                if (this.abort.signal.aborted) return;
             }
             const active = await current().catch(() => '');
             if (this.abort.signal.aborted) return;
             if (copied && (replaced(copied) || !hasItem(copied.id))) throw new Error('conflict');
             this.mobileDetail = true;
             showSaved(this, active, target, false, retry);
-        }, action === 'copy' ? 'save' : undefined);
+            if (unconfirmed) this.note(this.tr('deleteUnconfirmed'), true, 0);
+        }, 'save');
+    }
+
+    // 头像已删，酒馆还在等待整份设置的防抖提交。重试只能提交设置，不再发送删除命令。
+    private async saveRemoval(id: string) {
+        const { accountStorage, powerUserSettings } = api();
+        const { signal } = this.abort;
+        const valid = () => {
+            const ctx = api();
+            if (ctx.accountStorage !== accountStorage || ctx.powerUserSettings !== powerUserSettings) throw new Error('staleAction');
+            return !signal.aborted && !hasItem(id) && !owner(id);
+        };
+        while (valid()) {
+            const saved = await waitForSave(this, { removed: id });
+            if (!valid()) break;
+            this.clearNotice();
+            if (saved) return true;
+            const pop = this.question(this.tr('deleteUnconfirmed'), this.tr('retrySettings'));
+            const retry = await new Promise<boolean>(resolve => {
+                const dismiss = () => pop.close();
+                signal.addEventListener('abort', dismiss, { once: true });
+                pop.addEventListener('close', () => {
+                    signal.removeEventListener('abort', dismiss);
+                    resolve(pop.returnValue === 'ok');
+                }, { once: true });
+            });
+            if (!retry) break;
+        }
+        return false;
     }
 
     confirm(message: string, action: string, then: () => void, extra?: HTMLElement) {
         if (this.loading) return;
+        this.question(message, action, then, extra);
+    }
+
+    private question(message: string, action: string, then?: () => void, extra?: HTMLElement) {
         const pop = make('dialog', 'pmx-pop');
         pop.setAttribute('aria-label', message);
         const bar = make('div', 'pmx-line pmx-end');
         const no = button(this.tr('cancel'), () => pop.close());
-        const yes = button(action, () => { pop.close(); then(); }, undefined, 'pmx-primary');
+        const yes = button(action, () => { pop.close('ok'); then?.(); }, undefined, 'pmx-primary');
         bar.append(no, yes);
         pop.append(make('h3', '', message));
         if (extra) pop.append(extra);
@@ -680,6 +717,7 @@ export class Library {
         pop.onclose = () => pop.remove();
         pop.showModal();
         no.focus();
+        return pop;
     }
 
     guard(action: () => void) {

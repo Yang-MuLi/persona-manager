@@ -20,7 +20,7 @@ function translations() {
     return ready;
 }
 
-function warning(key: 'restorePending' | 'sameChatMultiple' | 'saveOutOfOrder' | 'staleChoice', current: () => boolean) {
+function warning(key: 'restorePending' | 'sameChatMultiple' | 'saveOutOfOrder' | 'staleChoice' | 'switchPending', current: () => boolean) {
     const { toastr } = window as Window & {
         toastr?: { warning(message: string, title: undefined, options: { escapeHtml: boolean }): void };
     };
@@ -187,6 +187,7 @@ function attachControls() {
     stopConnections = watchConnections(
         stillCurrent => warning('sameChatMultiple', stillCurrent),
         stillCurrent => warning('staleChoice', stillCurrent),
+        stillCurrent => warning('switchPending', stillCurrent),
     );
     hook?.removeEventListener('click', intercept, true);
     hook = document.querySelector<HTMLElement>('#persona-management-button > .drawer-toggle');

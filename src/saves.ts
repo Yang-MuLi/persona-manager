@@ -3,13 +3,22 @@ import type { api } from './host.js';
 type Host = ReturnType<typeof api>;
 type Account = Record<string, string>;
 type Snapshot = () => Account | undefined | Promise<Account | undefined>;
+export type SaveTarget = string | { removed: string };
+type Power = Host['powerUserSettings'];
+
+// 删除只有在姓名表和描述表里都没有这条记录时才算完成。同 ID 恢复的新卡不能再删一次。
+function matches(target: SaveTarget, power?: Power) {
+    if (typeof target === 'string') return true;
+    const absent = (rows: unknown) => !!rows && typeof rows === 'object' && !Array.isArray(rows) && !Object.hasOwn(rows, target.removed);
+    return absent(power?.personas) && absent(power?.persona_descriptions);
+}
 const key = 'persona-manager.save';
 const timeout = 10000;
 const marker = (data?: Account) => data && Object.hasOwn(data, key) ? data[key] : undefined;
 
 // 1.20.2 的设置接口即使写文件异常也可能返回 200。独立读取服务器副本，
-// 只比较本次随机标记。不要把回执中仍引用页面对象的 power_user 当成落盘证明。
-async function readOnce(ctx: Host, signal: AbortSignal): Promise<Account> {
+// 对照本次随机标记。不要把回执中仍引用页面对象的 power_user 当成落盘证明。
+async function readOnce(ctx: Host, signal: AbortSignal) {
     const response = await fetch('/api/settings/get', {
         method: 'POST', headers: ctx.getRequestHeaders(), body: '{}',
         cache: 'no-store', mode: 'same-origin', redirect: 'error', signal,
@@ -19,7 +28,7 @@ async function readOnce(ctx: Host, signal: AbortSignal): Promise<Account> {
     const data = typeof settings === 'string' ? JSON.parse(settings) : settings;
     const account = data?.accountStorage;
     if (!account || typeof account !== 'object' || Array.isArray(account)) throw new Error('settingsPending');
-    return account;
+    return { account: account as Account, power: data?.power_user as Power | undefined };
 }
 
 // 请求已读到旧状态、响应仍在途中时也可能收到写入通知。遇到交叠只复查一次，
@@ -83,12 +92,16 @@ export function watchSaves(warn: () => void) {
     return active.close;
 }
 
-function protectLatest(ctx: Host, id: string, snapshot: Snapshot, token: string, previous: string | null, active: Watch, repaired: boolean) {
+function protectLatest(ctx: Host, target: SaveTarget, snapshot: Snapshot, token: string, previous: string | null, active: Watch, repaired: boolean) {
     const { eventSource: source, accountStorage: storage } = ctx;
     const updated = ctx.eventTypes.SETTINGS_UPDATED!;
     const controller = new AbortController();
     const live = () => window.SillyTavern.getContext();
-    const current = () => !controller.signal.aborted && live().accountStorage === storage && storage?.getItem(key) === token;
+    const current = () => {
+        if (controller.signal.aborted) return false;
+        const host = live();
+        return host.accountStorage === storage && storage?.getItem(key) === token && matches(target, host.powerUserSettings);
+    };
     let checking = false, revision = 0;
     const inspect = async () => {
         let owner = false;
@@ -98,14 +111,14 @@ function protectLatest(ctx: Host, id: string, snapshot: Snapshot, token: string,
             if (!old || marker(old) === token || !current() || checking) return;
             owner = checking = true;
             const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]);
-            const disk = await readAccount(live(), signal, () => revision);
+            const { account: disk } = await readAccount(live(), signal, () => revision);
             if (!current() || marker(disk) === token) return; // 仅回执乱序，无需再写。
             // 只给本页见到的上一份请求补交一次。来源不明、账号已变或再次乱序时只提示。
             if (repaired || (marker(old) ?? null) !== previous || !sameStorage(disk, old)) {
                 active.warn();
                 return;
             }
-            if (!await confirmWrite(live(), id, controller.signal, () => {}, snapshot, true) && !controller.signal.aborted) active.warn();
+            if (!await confirmWrite(live(), target, controller.signal, () => {}, snapshot, true) && !controller.signal.aborted) active.warn();
         } catch {
             if (!controller.signal.aborted) active.warn();
         } finally { if (owner) checking = false; }
@@ -123,14 +136,18 @@ function protectLatest(ctx: Host, id: string, snapshot: Snapshot, token: string,
     source.on(updated, late);
 }
 
-export function confirmWrite(ctx: Host, id: string, signal: AbortSignal, waiting: () => void, snapshot: Snapshot, repair = false) {
+export function confirmWrite(ctx: Host, target: SaveTarget, signal: AbortSignal, waiting: () => void, snapshot: Snapshot, repair = false) {
+    const id = typeof target === 'string' ? target : target.removed;
     const source = ctx.eventSource, types = ctx.eventTypes;
     const updated = types?.SETTINGS_UPDATED, edited = types?.PERSONA_UPDATED, renamed = types?.PERSONA_RENAMED;
     if (!updated || !source?.on || !source.removeListener) return true;
     if (signal.aborted || !ctx.accountStorage) return false;
     const storage = ctx.accountStorage, active = watch, switched = types?.PERSONA_CHANGED;
     if (!repair) active?.stop?.();
-    const sameAccount = () => window.SillyTavern.getContext().accountStorage === storage;
+    const valid = () => {
+        const live = window.SillyTavern.getContext();
+        return live.accountStorage === storage && matches(target, live.powerUserSettings);
+    };
     const previous = storage.getItem(key);
     waiting();
     if (active) active.busy++;
@@ -149,13 +166,13 @@ export function confirmWrite(ctx: Host, id: string, signal: AbortSignal, waiting
             if (edited) source.removeListener(edited, changed);
             if (renamed) source.removeListener(renamed, changed);
             signal.removeEventListener('abort', stop);
-            if (ok && active && active === watch) protectLatest(ctx, id, snapshot, token, previous, active, repair);
+            if (ok && active && active === watch) protectLatest(ctx, target, snapshot, token, previous, active, repair);
             resolve(ok);
         };
         const mark = () => {
             if (finished) return;
             try {
-                if (!sameAccount()) return stop();
+                if (!valid()) return stop();
                 checking?.abort();
                 checking = undefined;
                 token = crypto.getRandomValues(new Uint32Array(3)).join('-');
@@ -166,19 +183,20 @@ export function confirmWrite(ctx: Host, id: string, signal: AbortSignal, waiting
             try {
                 const ack = await snapshot();
                 if (finished || !ack) return;
-                if (!sameAccount()) return stop();
+                if (!valid()) return stop();
                 if (marker(ack) !== token) {
                     older = (marker(ack) ?? null) === previous ? ack : undefined;
                     return;
                 }
                 checking?.abort();
                 const pending = checking = new AbortController();
-                let disk: Account;
-                try { disk = await readAccount(ctx, pending.signal, () => revision); }
+                let receipt;
+                try { receipt = await readAccount(ctx, pending.signal, () => revision); }
                 catch { if (!pending.signal.aborted) stop(); return; }
                 if (finished || pending.signal.aborted) return;
-                if (!sameAccount() || storage.getItem(key) !== token) return stop();
-                if (marker(disk) === token) return finish(true);
+                if (!valid() || storage.getItem(key) !== token) return stop();
+                const disk = receipt.account;
+                if (marker(disk) === token) return finish(matches(target, receipt.power));
                 if (older && !repair && sameStorage(disk, older)) {
                     repair = true;
                     mark();
@@ -187,9 +205,9 @@ export function confirmWrite(ctx: Host, id: string, signal: AbortSignal, waiting
         };
         const saved = () => { revision++; void check(); };
         const changed = (event: unknown) => {
-            const target = typeof event === 'string' ? event : (event as { avatarId?: unknown } | null)?.avatarId;
+            const editedId = typeof event === 'string' ? event : (event as { avatarId?: unknown } | null)?.avatarId;
             // 原版先改正文再通知。包括改回原内容的情形，每次同卡通知都撤销之前的核验。
-            if (!finished && target === id) mark();
+            if (!finished && editedId === id) mark();
         };
         let timer = setTimeout(() => {
             try {

@@ -437,7 +437,7 @@ test('nonempty boolean commands preserve native matching without leaking unrecog
 });
 
 test('only entry scan depth follows native numeric command coercion, including a zero-length scan', () => {
-    for (const [value, expected] of [['-0', 0], ['-1', 0], ['00000000000000001', 1], ['0x1', 1],
+    for (const [value, expected] of [['-1', 0], ['00000000000000001', 1], ['0x1', 1],
         [' 0X10 ', 16], ['0o17', 15], ['0b11', 3], ['-.5', 0], ['-1e1', 0], [''], [' '], ['0b2'], ['0x'],
         ['1_000'], ['-0x1'], ['-Infinity'], ['-9007199254740992'], ['1e309'], ['1ms'], [false], [[1]]]) {
         const timers = { sticky: value, cooldown: value, delay: value };
@@ -497,6 +497,26 @@ test('only sticky and cooldown retain the truthiness of a validated decimal zero
     }
 });
 
+test('negative zero from a command registers sticky and cooldown, unlike numeric zero', () => {
+    for (const value of ['-0', ' -000.00 ', '-.0', '-0.', '-0e2', '-.00E-3', -0, 0]) {
+        const timers = { sticky: value, cooldown: value, delay: '-0' };
+        const expected = typeof value === 'string' ? '0' : 0;
+        const local = { 0: { uid: 0, key: ['Blue'], content: '', ...timers, scanDepth: value } };
+        const card = [{ ...lore.entries[1], extensions: { ...timers, scan_depth: value } }];
+        for (const entries of [local, card]) {
+            const book = normalizeBook({ entries, scan_depth: '-0' }, 'A');
+            assert.equal(book.scan_depth, undefined);
+            assert.deepEqual(book.entries[0].extensions, { sticky: expected, cooldown: expected, scan_depth: 0 });
+            assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+        }
+    }
+    for (const value of ['-1', '-.01', '-1e-9999', '--0', '-0x0', '-0 e1', '-0s', '-0e', '-00000000000000000']) {
+        const fields = { sticky: value, cooldown: value, delay: value };
+        const entries = [{ ...lore.entries[1], extensions: fields }];
+        assert.deepEqual(normalizeBook({ entries }, 'A').entries[0].extensions, {});
+    }
+});
+
 test('entry scan depth accepts decimal commands and injection depth stays numeric, without relaxing other options', () => {
     for (const value of [1.5, 0.5, '1.5', ' +.5 ', NaN, Infinity, -1, '-0.5', '1e3', '0x10', 'x', true, {}, [1.5], 2 ** 53]) {
         const valid = [1.5, 0.5, '1.5', ' +.5 ', '1e3'].includes(value);
@@ -524,6 +544,19 @@ test('a native negative scan limit stays at zero through repeated card normaliza
         assert.equal(book.scan_depth, undefined);
         assert.deepEqual(normalizeBook(clone(book), 'A'), book);
         assert.ok(Object.is(entries[3].scanDepth, value));
+    }
+});
+
+test('SillyTavern character books keep a stopped scan when the server writes a negative number', () => {
+    for (const value of [-1, -0.5, -Number.MAX_SAFE_INTEGER]) {
+        for (const entry of lore.entries) {
+            const source = { ...entry, extensions: { position: entry.extensions.position, scan_depth: value, depth: value } };
+            const book = normalizeBook({ entries: [source], scan_depth: value }, 'A');
+            assert.deepEqual(book.entries[0].extensions, { position: entry.extensions.position, scan_depth: 0 });
+            assert.equal(book.scan_depth, undefined);
+            assert.equal(source.extensions.scan_depth, value);
+            assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+        }
     }
 });
 
@@ -572,13 +605,35 @@ test('numeric Risu probability switches preserve zero without overriding a typed
     }
 });
 
+test('a negative recursion level still waits for recursion and keeps its order on either side of a card', () => {
+    const levels = [-Number.MAX_SAFE_INTEGER, -2, -0.5, 0, 0.5, 1, true, false];
+    const local = levels.map((level, uid) => ({ uid, content: 'river', key: ['Blue'], delayUntilRecursion: level }));
+    const card = levels.map((level, id) => ({ ...lore.entries[1], id, extensions: { delay_until_recursion: level } }));
+    for (const entries of [local, card]) {
+        const book = normalizeBook({ entries }, 'A');
+        assert.deepEqual(book.entries.map(e => e.extensions.delay_until_recursion), levels);
+        assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+    }
+    const fields = { delay_until_recursion: -1, scan_depth: -1, sticky: -1, cooldown: -1, delay: -1, depth: -1, role: -1 };
+    const read = entry => normalizeBook({ entries: [{ content: '', ...entry, extensions: fields }] }, 'A').entries[0];
+    assert.deepEqual(read({ keys: [], position: 'before_char' }).extensions, { scan_depth: 0, delay_until_recursion: -1 });
+    for (const entry of [{ keys: ['Blue'] }, { position: 'after_char' }, { keys: ['Blue'], position: 'outside' },
+        { keys: 'Blue', position: 'after_char' }, { keys: [true, 'Blue'], position: 'before_char' }]) {
+        assert.deepEqual(read(entry).extensions, {});
+    }
+    for (const value of [-(2 ** 53), 2 ** 53, NaN, Infinity, -Infinity, {}, [1]]) {
+        const entries = [{ ...lore.entries[1], extensions: { ...fields, delay_until_recursion: value, scan_depth: value } }];
+        assert.deepEqual(normalizeBook({ entries }, 'A').entries[0].extensions, {});
+    }
+});
+
 test('fractional recursion levels retain their order through a native and portable round trip', () => {
     const levels = [1.5, 1, 0.5, 0, true, false];
     const entries = levels.map((delayUntilRecursion, uid) => ({ uid, key: [], content: '', delayUntilRecursion }));
     const book = normalizeBook({ entries }, 'A');
     assert.deepEqual(book.entries.map(e => e.extensions.delay_until_recursion), levels);
     assert.deepEqual(normalizeBook(clone(book), 'A'), book);
-    for (const invalid of [NaN, Infinity, -1, '1.5', {}, [1]]) {
+    for (const invalid of [NaN, Infinity, -Infinity, -(2 ** 53), '-1', '1.5', {}, [1]]) {
         const [item] = normalizeBook({ entries: [{ ...entries[0], delayUntilRecursion: invalid }] }, 'A').entries;
         assert.equal(item.extensions.delay_until_recursion, undefined);
     }

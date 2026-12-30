@@ -1826,6 +1826,147 @@ function settingsHost(t) {
     return { ctx, ui, settings, events, written, create, guarded, ack };
 }
 
+// Deleting an avatar and persisting the resulting settings are separate host requests.
+function removalHost(t) {
+    const f = settingsHost(t);
+    const { ctx, ui, settings, written } = f;
+    const id = '1.png';
+    settings.personas[id] = 'B';
+    settings.persona_descriptions[id] = { description: 'second', lorebook: '' };
+    ui.items = list();
+    ui.form = draft(ui.items.find(item => item.id === id));
+    ui.draw();
+    const disk = { power_user: structuredClone(settings) };
+    ctx.SlashCommandParser.commands['persona-delete'] = { callback({ persona, silent }) {
+        assert.equal(silent, 'false');
+        assert.equal(persona, id);
+        written.push('delete');
+        delete settings.personas[id];
+        delete settings.persona_descriptions[id];
+        return 'true';
+    } };
+    replaceGlobal(t, 'fetch', async url => {
+        assert.equal(url, '/api/settings/get');
+        return Response.json({ settings: JSON.stringify(disk) });
+    });
+    const commit = () => {
+        disk.accountStorage = ctx.accountStorage.getState();
+        disk.power_user = structuredClone(settings);
+        f.ack(disk.accountStorage);
+    };
+    t.after(() => ui.abort.abort());
+    return { ...f, id, disk, commit };
+}
+
+test('deletion protects the page and waits to redraw through debounce and a stale receipt', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const { ui, ctx, id, guarded, ack, commit, events, written } = removalHost(t);
+    const previous = ctx.accountStorage.getState();
+    ui.manage(id, 'remove'); await tick();
+    t.mock.timers.tick(750);
+    assert.ok(ui.loading && guarded());
+    assert.equal(ui.alert.textContent, 'savingSettings');
+    assert.equal(ui.form.id, id);
+    assert.notDeepEqual(ctx.accountStorage.getState(), previous);
+    ui.close();
+    ui.manage(id, 'remove');
+    ack(previous); await tick();
+    assert.ok(ui.modal.open && ui.loading && guarded());
+    commit(); await tick();
+    assert.ok(!ui.loading && !guarded() && ui.alert.hidden);
+    assert.equal(ui.form.id, '0.png');
+    assert.equal(ui.items.some(i => i.id === id), false);
+    assert.deepEqual(written, ['delete']);
+    assert.equal(events.listenerCount('saved'), 0);
+});
+
+for (const mode of ['no write', 'old name', 'old description', 'no data', 'timeout']) {
+    test('deletion retries only the settings write after ' + mode, async t => {
+        t.mock.timers.enable({apis:['setTimeout']});
+        const { ui, ctx, id, guarded, disk, ack, written, commit, events } = removalHost(t);
+        ui.manage(id, 'remove'); await tick();
+        const first = ctx.accountStorage.getState();
+        if (mode === 'timeout') t.mock.timers.tick(10000);
+        else {
+            if (mode !== 'no write') disk.accountStorage = first;
+            if (mode === 'old name') delete disk.power_user.persona_descriptions[id];
+            if (mode === 'old description') delete disk.power_user.personas[id];
+            if (mode === 'no data') delete disk.power_user;
+            ack(first);
+        }
+        await tick();
+        const retry = ui.modal.button('retrySettings');
+        assert.ok(retry && guarded() && ui.loading);
+        assert.equal(events.listenerCount('saved'), 0);
+        retry.click(); await tick();
+        assert.notDeepEqual(ctx.accountStorage.getState(), first);
+        assert.ok(guarded());
+        commit(); await tick();
+        assert.ok(!ui.loading && !guarded() && !ui.dirty && ui.alert.hidden);
+        assert.deepEqual(written, ['delete']);
+        assert.equal(ui.form.id, '0.png');
+        assert.equal(events.listenerCount('saved'), 0);
+    });
+}
+
+for (const mode of ['skip', 'abort', 'recreated', 'different account']) {
+    test('deletion retry releases its guard without touching another card: ' + mode, async t => {
+        const { ui, ctx, settings, id, guarded, ack, written, events } = removalHost(t);
+        ui.manage(id, 'remove'); await tick(); ack(); await tick();
+        const pop = ui.modal.querySelector('dialog[open]');
+        assert.ok(pop && guarded());
+        const before = ctx.saveSettingsDebounced.mock.callCount();
+        if (mode === 'skip') pop.button('cancel').click();
+        if (mode === 'abort') ui.abort.abort();
+        if (mode === 'recreated') {
+            settings.personas[id] = 'replacement';
+            settings.persona_descriptions[id] = {description:'new'};
+            pop.button('retrySettings').click();
+        }
+        if (mode === 'different account') {
+            ctx.accountStorage = { ...ctx.accountStorage };
+            pop.button('retrySettings').click();
+        }
+        await tick();
+        assert.ok(!guarded() && !ui.loading && !pop.open);
+        assert.equal(events.listenerCount('saved'), 0);
+        assert.equal(ctx.saveSettingsDebounced.mock.callCount(), before);
+        assert.deepEqual(written, ['delete']);
+        assert.equal(settings.personas[id], mode === 'recreated' ? 'replacement' : undefined);
+        if (mode === 'skip') assert.equal(ui.alert.textContent, 'deleteUnconfirmed');
+    });
+}
+
+test('deletion cancelled by the host does not mark or submit settings', async t => {
+    const { ui, ctx, id, guarded } = removalHost(t);
+    ctx.SlashCommandParser.commands['persona-delete'].callback = () => 'false';
+    replaceGlobal(t, 'fetch', async () => Response.json(['0.png',id]));
+    ui.manage(id, 'remove'); await tick();
+    assert.equal(ui.form.id, id);
+    assert.ok(!ui.loading && !guarded());
+    assert.equal(ctx.saveSettingsDebounced.mock.callCount(), 0);
+});
+
+test('deletion is resubmitted only for a recognized older write, never by repeating avatar removal', async t => {
+    const { watchSaves } = await import('../dist/saves.js');
+    const { ui, ctx, id, settings, ack, commit, disk, written } = removalHost(t);
+    const warnings = [];
+    t.after(watchSaves(() => warnings.push('warn')));
+    const older = { power_user: structuredClone(settings), accountStorage: ctx.accountStorage.getState() };
+    ui.manage(id, 'remove'); await tick();
+    commit(); await tick();
+    const marker = ctx.accountStorage.getState();
+    ack(older.accountStorage); await tick();
+    assert.deepEqual(ctx.accountStorage.getState(), marker);
+    Object.assign(disk, older);
+    ack(older.accountStorage); await tick();
+    assert.notDeepEqual(ctx.accountStorage.getState(), marker);
+    commit(); await tick();
+    assert.deepEqual(warnings, []);
+    assert.equal(disk.power_user.personas[id], undefined);
+    assert.deepEqual(written, ['delete']);
+});
+
 function uploadHost(t) {
     const host = settingsHost(t);
     const { ctx, ui, settings, create } = host;

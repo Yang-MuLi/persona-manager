@@ -664,7 +664,13 @@ function snapshot(ctx: Context) {
     return { target, name: ctx.getCurrentChatId(), metadata: ctx.chatMetadata };
 }
 
-type Selection = { chat: NonNullable<ReturnType<typeof snapshot>>; id: string; control: AbortController };
+type Selection = {
+    chat: NonNullable<ReturnType<typeof snapshot>>;
+    id: string;
+    displayName: Context['name1'];
+    confirmed: string | undefined;
+    control: AbortController;
+};
 type Request = { connection?: Connection; personas: string[]; selected?: string | null };
 type Picker = (title: string, message: string, ids: string[], options: {
     highlightPersonas: boolean; targetedChar: Connection;
@@ -699,7 +705,7 @@ export function chatLoading() {
 }
 
 type Warn = (stillCurrent: () => boolean) => void;
-export function watchConnections(warnMultiple?: Warn, warnStale?: Warn): () => void {
+export function watchConnections(warnMultiple?: Warn, warnStale?: Warn, warnSwitch?: Warn): () => void {
     const ctx = api(), { eventTypes: types, eventSource: events } = ctx;
     pruneRestore(ctx, true);
     reconcileOwners(ctx);
@@ -712,6 +718,8 @@ export function watchConnections(warnMultiple?: Warn, warnStale?: Warn): () => v
     }
     let stopped = false;
     let previous = snapshot(ctx);
+    // 发出 persona-set 后，取消头像核对也撤不回酒馆正在重绘的开场白。
+    let applying: { task: Selection; avatar: string } | undefined;
     let selectionRevision = 0, navigation = 0;
     function cancel() {
         pending.get(events)?.control.abort();
@@ -773,8 +781,19 @@ export function watchConnections(warnMultiple?: Warn, warnStale?: Warn): () => v
         if (stopped) return;
         const live = api();
         const placeholder = typeof id === 'string' && releasePlaceholder(live, id);
+        const confirmed = selectedAvatar(live.powerUserSettings) === id;
         confirmSelection(live.powerUserSettings, id);
         if (placeholder) unconfirmedSelection.add(live.powerUserSettings);
+        if (applying && typeof id === 'string') {
+            // 重绘结束时原版广播的是当时的头像，中途手选后可能再广播一次。重选同一头像不发事件，
+            // 但管理器会直接确认它，和进入当前聊天时的记录比较即可分辨这次重选。
+            const { chat } = applying.task;
+            const next = pending.get(events);
+            const reselected = confirmed && next && next !== applying.task && next.confirmed !== id;
+            if (applying.avatar === id && !reselected &&
+                (chat.metadata !== live.chatMetadata || chat.target !== chatTarget(live))) return;
+            applying.avatar = id;
+        }
         onSelection();
     });
     listen(types.PERSONA_LOCK_CHANGED, change => {
@@ -887,12 +906,26 @@ export function watchConnections(warnMultiple?: Warn, warnStale?: Warn): () => v
         }
         const id = choice;
         if (!id || id !== id.trim()) return;
-        const task = { chat: now, id, control: new AbortController() };
+        const task = {
+            chat: now, id, displayName: host.name1, confirmed: selectedAvatar(host.powerUserSettings), control: new AbortController(),
+        };
         pending.set(events, task);
+        // 原版可能在 persona-set 内重载聊天。让 CHAT_CHANGED 正常结束，等开场白完成再核对最新目标。
+        if (applying?.task.chat.name !== name) await apply(task);
+        else if (applying && applying.avatar !== id) {
+            // 酒馆在这里已经允许发言。仅当旧开场确实挡住另一身份时提醒，避免迟到的译文误报。
+            warnSwitch?.(() => !!applying && pending.get(events) === task && applying.avatar !== id &&
+                task.chat.metadata === api().chatMetadata && task.chat.target === chatTarget(api()));
+        }
+    });
+
+    async function apply(task: Selection) {
+        const { id } = task;
         const stillCurrent = () => {
             if (task.control.signal.aborted || stopped) return false;
             const live = api();
-            return live.chatMetadata === task.chat.metadata && chatTarget(live) === task.chat.target &&
+            // 临时改名不发 PERSONA_CHANGED，也要让出这次自动切换。
+            return live.name1 === task.displayName && live.chatMetadata === task.chat.metadata && chatTarget(live) === task.chat.target &&
                 selectionFor(live) === id && Object.hasOwn(live.powerUserSettings.personas, id);
         };
         try {
@@ -910,7 +943,7 @@ export function watchConnections(warnMultiple?: Warn, warnStale?: Warn): () => v
             guardRestore(api(), id);
             // persona-get 只查设置。和原生加载器一样核对实际头像列表，缺图时不创建也不解锁。
             const response = await fetch('/api/avatars/get', {
-                method: 'POST', headers: host.getRequestHeaders(), mode: 'same-origin', redirect: 'error',
+                method: 'POST', headers: api().getRequestHeaders(), mode: 'same-origin', redirect: 'error',
                 signal: AbortSignal.any([task.control.signal, AbortSignal.timeout(5000)]),
             });
             if (!response.ok || !stillCurrent()) return;
@@ -918,14 +951,29 @@ export function watchConnections(warnMultiple?: Warn, warnStale?: Warn): () => v
             if (!Array.isArray(avatars) || !avatars.includes(id) || !stillCurrent()) return;
             if (active === id) {
                 if (needsLock()) await toggleLock(id, 'chat', links(id, api(), false), needsLock);
-            } else if (await current() === active && stillCurrent()) await activate(id, stillCurrent);
+            } else if (await current() === active && stillCurrent()) {
+                await activate(id, () => {
+                    // 要等最后一次 persona-get 通过。更早的校验仍能被下一次切换直接取消。
+                    if (!stillCurrent()) return false;
+                    applying = { task, avatar: id };
+                    return true;
+                });
+            }
         } catch { /* 校验中断或原生命令失败时，不再尝试按名字切换。 */ }
-        finally { if (pending.get(events) === task) pending.delete(events); }
-    });
+        finally {
+            if (pending.get(events) === task) pending.delete(events);
+            if (applying?.task === task) {
+                applying = undefined;
+                const next = pending.get(events);
+                if (next && next.chat.name === task.chat.name) await apply(next);
+            }
+        }
+    }
 
     return () => {
         if (stopped) return;
         stopped = true;
+        applying = undefined;
         selected.delete(settings);
         restores.delete(settings);
         if (loadingChats.get(events) === loading) loadingChats.delete(events);

@@ -361,7 +361,7 @@ const settings = () => ({
     persona_allow_multi_connections: false,
 });
 
-function setup(t, nativeLoader, warnMultiple, warnStale) {
+function setup(t, nativeLoader, warnMultiple, warnStale, warnSwitch) {
     const listeners = new Map();
     const eventSource = {
         on(event, action) {
@@ -406,7 +406,7 @@ function setup(t, nativeLoader, warnMultiple, warnStale) {
         eventSource.on('chat', nativeLoader);
         eventSource.makeFirst = (event, action) => listeners.set(event, new Set([action, ...listeners.get(event)]));
     }
-    const stop = watchConnections(warnMultiple, warnStale);
+    const stop = watchConnections(warnMultiple, warnStale, warnSwitch);
     t.after(() => {
         stop();
         if (previous === undefined) delete globalThis.window;
@@ -858,6 +858,122 @@ test('restored exclusive conflicts are reported by type and ID without editing e
     conflicts[0].id = 'changed';
     assert.deepEqual(data, before);
     assert.deepEqual(connectionConflicts(A, { ...data, persona_allow_multi_connections: true }), []);
+});
+
+// 1.20.2 先替换 user_avatar，等角色开场白或群聊重载结束，才广播此时的头像。
+async function duringGreeting(t, target = 1, autoLock = false, warnSwitch) {
+    const session = setup(t, () => {}, undefined, undefined, warnSwitch);
+    const { state, host, go, emit } = session;
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    host.powerUserSettings.persona_auto_lock = autoLock;
+    host.SlashCommandParser.commands['persona-set'].callback = async (args, value) => {
+        if (state.active === value) return;
+        state.active = value;
+        host.name1 = host.powerUserSettings.personas[value];
+        state.selections.push({ args, value });
+        if (autoLock && host.chatMetadata.persona !== value) {
+            host.chatMetadata.persona = value;
+            await emit('lock', { type: 'chat' });
+        }
+        if (value === B) {
+            entered.resolve();
+            await resume.promise;
+        }
+        await emit('persona', state.active);
+    };
+    if (autoLock) host.powerUserSettings.persona_descriptions[B].connections = [
+        target === 1 ? character('海.png') : group(target),
+    ];
+    const opening = go(target, autoLock ? null : B);
+    await entered.promise;
+    assert.equal(await current(), '');
+    return { ...session, finish: async () => { resume.resolve(); await opening; } };
+}
+
+for (const target of [1, 'garden']) {
+    for (const auto of [false, true]) {
+        test('same-name return while a greeting redraws rechecks the original lock: ' + target + '/' + auto, async t => {
+            const { state, host, go, finish } = await duringGreeting(t, target, auto);
+            await go(0, A);
+            await finish();
+            assert.equal(await current(), A);
+            assert.equal(state.active, A);
+            assert.deepEqual(state.selections.map(s => s.value), [B, A]);
+            assert.deepEqual(host.chatMetadata, { persona: A });
+            assert.equal(state.requests.length, 2);
+            assert.equal(state.saves, 0);
+        });
+    }
+}
+
+for (const id of [A, B]) {
+    test('the pending identity reminder applies only while the overlapping target differs: ' + id, async t => {
+        const reminders = [];
+        const { go, finish } = await duringGreeting(t, 1, false, valid => reminders.push(valid));
+        assert.equal(reminders.length, 0);
+        await go(0, id);
+        await go(0, id);
+        assert.deepEqual(reminders.map(valid => valid()), id === A ? [true] : []);
+        await finish();
+        assert.ok(reminders.every(valid => !valid()));
+    });
+}
+
+for (const action of ['manual', 'reselect', 'temporary name', 'lock', 'unmount', 'same lock', 'reload', 'new target', 'left', 'avatar gone']) {
+    test('a late greeting respects the latest choice: ' + action, async t => {
+        const { state, host, emit, go, finish, stop } = await duringGreeting(t);
+        await go(0, action === 'same lock' ? B : A);
+        if (action === 'manual') {
+            state.active = C;
+            await emit('persona', C);
+        } else if (action === 'reselect') await activate(B);
+        else if (action === 'temporary name') host.name1 = '临时昵称';
+        else if (action === 'lock') {
+            host.chatMetadata.persona = B;
+            await emit('lock', { type: 'chat' });
+        } else if (action === 'unmount') stop();
+        else if (action === 'reload') await go(0, A);
+        else if (action === 'new target') await go('garden', C);
+        else if (action === 'left') await go(null, null, '');
+        else if (action === 'avatar gone') state.response = () => Response.json([B, C]);
+        await finish();
+        const expected = action === 'manual' || action === 'new target' ? C : action === 'reload' ? A : B;
+        assert.equal(state.active, expected);
+        if (action === 'temporary name') assert.equal(host.name1, '临时昵称');
+        assert.deepEqual(state.selections.map(s => s.value), action === 'reload' ? [B, A] : action === 'new target' ? [B, C] : [B]);
+        assert.equal(state.saves, 0);
+    });
+}
+
+for (const manual of [B, C]) {
+    test('a choice made during a greeting belongs to that visit only: ' + manual, async t => {
+        const { state, go, finish } = await duringGreeting(t);
+        await go(0, A);
+        await activate(manual);
+        assert.equal(await current(), manual);
+        await go('garden', A);
+        await finish();
+        assert.equal(await current(), A);
+        assert.equal(state.selections.at(-1).value, A);
+        assert.equal(state.requests.length, 2);
+    });
+}
+
+test('the previous persona-get is cancellable until the host starts the greeting', async t => {
+    const { state, go } = setup(t);
+    const lookup = Promise.withResolvers(), entered = Promise.withResolvers();
+    state.get = id => {
+        if (id !== B) return id ?? state.active;
+        entered.resolve();
+        return lookup.promise;
+    };
+    const old = go(1, B);
+    await entered.promise;
+    await go('garden', C);
+    assert.equal(state.active, C);
+    lookup.resolve(B);
+    await old;
+    assert.deepEqual(state.selections.map(s => s.value), [C]);
 });
 
 test('same-name chat switches use an existing explicit chat lock for characters and groups only once', async t => {
