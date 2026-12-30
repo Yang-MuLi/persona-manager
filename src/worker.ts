@@ -1,5 +1,5 @@
 import { compact, detachCard, finishPng, inputLimit, photoFormat, readPng, renderPhoto } from './png.js';
-import type { BackupFrame, Extract, Profile } from './profile.js';
+import { prepareBackupBook, type BackupFrame, type Extract, type Profile } from './profile.js';
 import type { Book } from './lore.js';
 
 export type Crop = { x: number; y: number; size: number };
@@ -9,8 +9,8 @@ export type Job = { image: Blob } & (
     { kind: 'save'; person: Profile; book?: Book; fullResolution?: boolean; archive?: { frame?: BackupFrame };
         expectedSize?: { width: number; height: number; format: ImageFormat } }
 );
-// 两个标记只在 imageBatch 的串行任务中使用。每个批次拥有自己的线程。
-export type Request = Job & { keepImage?: boolean; reuseImage?: boolean };
+// 复用标记只在 imageBatch 的串行任务中使用。每个批次拥有自己的线程。
+export type Request = Job & { keepImage?: boolean; reuseImage?: boolean; keepBook?: boolean; reuseBook?: string };
 export type Output = {
     png: Blob; card?: Extract; width?: number; height?: number; format?: ImageFormat;
     artwork?: BackupFrame & { image: Blob; preview: Blob }; crc32?: number;
@@ -20,7 +20,7 @@ const channel = globalThis as unknown as {
     postMessage: (value: Output | { error: string }) => void;
 };
 
-// 只保留已校验过的干净 PNG 片段及 CRC。取景、正文、书、文件名始终来自本次请求。
+// 只保留已校验过的干净 PNG 片段及 CRC。书和图片分开复用，取景、正文和文件名始终来自本次请求。
 let previous: Pick<Awaited<ReturnType<typeof readPng>>, 'matches' | 'save'> | undefined;
 async function processImage(job: Request): Promise<Output> {
     const { image } = job;
@@ -55,7 +55,21 @@ async function processImage(job: Request): Promise<Output> {
     return chunks.save(job.person, job.book, job.archive?.frame);
 }
 
+let previousBook: Book | undefined;
 channel.onmessage = async ({ data }) => {
-    try { channel.postMessage(await processImage(data)); }
-    catch (e) { channel.postMessage({ error: e instanceof Error ? e.message : 'badPng' }); }
+    const ready = data.reuseBook !== undefined ? previousBook : undefined;
+    previousBook = undefined;
+    try {
+        if (data.reuseBook !== undefined) {
+            if (data.kind !== 'save' || !data.archive || data.book || !ready || ready.name !== data.reuseBook) {
+                throw new Error('workerFail');
+            }
+            data.book = ready;
+        } else if (data.keepBook && data.kind === 'save' && data.archive && data.book) {
+            data.book = prepareBackupBook(data.book);
+        }
+        const output = await processImage(data);
+        channel.postMessage(output);
+        if (data.keepBook && data.kind === 'save' && data.archive) previousBook = data.book;
+    } catch (e) { channel.postMessage({ error: e instanceof Error ? e.message : 'badPng' }); }
 };

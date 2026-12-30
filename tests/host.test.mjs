@@ -75,6 +75,59 @@ function setupInfo(t, cardInfo = {}) {
     };
 }
 
+test('shared tag validation preserves each spelling, note, order and edit boundary', t => {
+    const emoji = '🐈'.repeat(100);
+    const { info } = setupInfo(t, {
+        [first]: { tags: ['Café', 'Alpha', emoji, '字', 'ß'], notes: '一' },
+        [second]: { tags: ['ALPHA', 'Alpha', 'Cafe\u0301', 'Café', ' 字 ', emoji, 'SS', 'ß'], notes: '二' },
+    });
+    const [a, b] = list();
+    assert.deepEqual(a.user.tags, ['Café', 'Alpha', emoji, '字', 'ß']);
+    assert.deepEqual(b.user.tags, ['ALPHA', 'Café', '字', emoji, 'SS']);
+    assert.equal(b.user.notes, '二');
+    assert.equal(b.invalid, undefined);
+    a.user.tags.length = 0;
+    assert.equal(info()[first].tags.length, 5);
+    assert.equal(b.user.tags.length, 5);
+    info()[second].tags.splice(0, 2, '改名');
+    assert.equal(list()[1].user.tags[0], '改名');
+});
+
+test('a validated tag cannot excuse invisible controls or a 129th distinct tag on a later card', t => {
+    const tags = Array.from({ length: 128 }, (_, i) => '标签' + i);
+    const { info } = setupInfo(t, {
+        [first]: { tags: ['多的', '🦊', 'ok'] },
+        [second]: { tags: ['ok\n', '\t🦊', 'ok', '🦊'] },
+    });
+    const [a, b] = list();
+    assert.equal(a.invalid, undefined);
+    assert.equal(b.invalid, true);
+    assert.deepEqual(b.user.tags, ['ok', '🦊']);
+    info()[second].tags = [...tags, '多的'];
+    const current = list()[1];
+    assert.equal(current.invalid, true);
+    assert.deepEqual(current.user.tags, tags);
+    info()[second].tags = [...tags, '标签0'];
+    assert.equal(list()[1].invalid, undefined);
+});
+
+test('high-cardinality tag libraries keep the same Unicode folding past the cache limit', t => {
+    const { info, host } = setupInfo(t);
+    const { personas, persona_descriptions } = host.powerUserSettings;
+    const shared = ['α', 'Α', 'ω', 'Å', 'Å', '🧑‍🎨', '𐐨', '𐐀', 'ǰ', 'J\u030c', 'i\u0307', 'İ', 'ﬃ', 'Ffi'];
+    const expected = ['α', 'ω', 'Å', '🧑‍🎨', '𐐨', 'ǰ', 'i\u0307', 'ﬃ'];
+    for (let i = 0; i < 10; i++) {
+        const id = i + '.png';
+        personas[id] = 'Name ' + i;
+        persona_descriptions[id] = {};
+        info()[id] = { tags: [...Array.from({ length: 96 }, (_, j) => i + '-' + j), ...shared] };
+    }
+    for (const item of list().slice(2)) {
+        assert.equal(item.invalid, undefined);
+        assert.deepEqual(item.user.tags.slice(96), expected);
+    }
+});
+
 test('card-only edits stay with one avatar, omit empty fields and never invoke a native update', async t => {
     const { host, state, calls, info, saves } = setupInfo(t);
     const before = structuredClone(host.powerUserSettings);

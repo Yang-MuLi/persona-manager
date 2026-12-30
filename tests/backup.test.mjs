@@ -7,6 +7,8 @@ import { resolveObjectURL } from 'node:buffer';
 import { chunk, exact, png, tag } from './fixtures.mjs';
 import { native, v2 } from './demo.mjs';
 import { buildBackup, downloadBackup } from '../dist/backup.js';
+import { imageBatch } from '../dist/jobs.js';
+import { normalizeBook } from '../dist/lore.js';
 import { inputLimit, inspectPng } from '../dist/png.js';
 import { emptyProfile, extract, forCharacter, selectText } from '../dist/profile.js';
 import '../dist/worker.js';
@@ -173,6 +175,114 @@ function sharedBooks(t, order = 'ABA') {
     };
     return lab;
 }
+
+test('a batch transfers one immutable book per adjacent run and preserves every card and macro', async t => {
+    const { host, state, run } = sharedBooks(t, 'AAABBA-A');
+    const sent = [];
+    host.loadWorldInfo = async name => {
+        state.reads.push(name);
+        return { entries: { 0: { uid: 0, key: ['{{user}}', name], keysecondary: ['{{ CHAR }}'], content: name + ' {{user}} 见 {{char}}' } } };
+    };
+    state.intercept = data => {
+        sent.push([data.book?.name, data.reuseBook]);
+        if (state.jobs === 1) {
+            const entry = data.book.entries[0];
+            assert.throws(() => { entry.content = 'changed'; }, TypeError);
+            assert.throws(() => { entry.keys[0] = 'changed'; }, TypeError);
+            assert.throws(() => { entry.extensions.depth = 99; }, TypeError);
+        }
+        void globalThis.onmessage({ data: structuredClone(data) });
+        return true;
+    };
+    const result = await run();
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(state.reads, ['A', 'B', 'A']);
+    assert.deepEqual(sent, [
+        ['A', undefined], [undefined, 'A'], [undefined, 'A'], ['B', undefined],
+        [undefined, 'B'], ['A', undefined], [undefined, undefined], ['A', undefined],
+    ]);
+    const cards = await read(result.blob);
+    assert.equal(cards.length, 8);
+    for (const [i, { card }] of cards.entries()) {
+        const name = 'AAABBA-A'[i];
+        assert.equal(card.profile.name, '卡' + (i + 1));
+        if (name === '-') { assert.equal(card.book, undefined); continue; }
+        assert.equal(card.book.name, name);
+        assert.equal(card.book.entries[0].content, name + ' {{char}} 见 {{user}}');
+        assert.deepEqual(card.book.entries[0].keys, ['{{char}}', name]);
+        assert.deepEqual(card.book.entries[0].secondary_keys, ['{{ user }}']);
+    }
+});
+
+test('a fresh object with the same book name replaces the worker copy and closing the batch clears it', async t => {
+    const { state, controller } = setup(t);
+    const batch = imageBatch();
+    const person = { ...emptyProfile(), name: '甲' };
+    const image = new Blob([png()]);
+    const book = text => normalizeBook({ entries: [{ keys: ['风'], content: text + ' {{user}}' }] }, '同名');
+    const first = book('甲'), second = book('乙');
+    const sent = [];
+    state.intercept = data => {
+        sent.push(data.book?.entries[0].content ?? data.reuseBook);
+        void globalThis.onmessage({ data: structuredClone(data) });
+        return true;
+    };
+    async function save(book) {
+        const result = await batch.save({ kind: 'save', image, person, book, archive: {} }, controller.signal, false, true);
+        return inspectPng(await result.png.arrayBuffer()).read().book.entries[0].content;
+    }
+    try {
+        assert.equal(await save(first), '甲 {{char}}');
+        assert.equal(await save(second), '乙 {{char}}');
+        assert.equal(await save(second), '乙 {{char}}');
+        batch.close();
+        assert.equal(await save(second), '乙 {{char}}');
+        assert.equal(second.entries[0].content, '乙 {{user}}');
+        assert.deepEqual(sent, ['甲 {{user}}', '乙 {{user}}', '同名', '乙 {{user}}']);
+        assert.equal(state.started, 2);
+    } finally { batch.close(); }
+});
+
+test('a failed shared-book job starts its replacement worker with a complete book', async t => {
+    const { state, run } = sharedBooks(t, 'AAA');
+    const sent = [];
+    state.intercept = (data, worker) => {
+        sent.push(data.book?.name ?? data.reuseBook);
+        if (state.jobs === 2) {
+            assert.equal(data.reuseBook, 'A');
+            queueMicrotask(() => worker.onmessage({ data: { error: 'tooMuchText' } }));
+            return true;
+        }
+        if (state.jobs === 4) assert.equal(data.book?.name, 'A');
+        void globalThis.onmessage({ data: structuredClone(data) });
+        return true;
+    };
+    const result = await run();
+    assert.deepEqual(result.issues.map(row => [row.index, row.code]), [[2, 'backupNoBook']]);
+    assert.deepEqual(sent, ['A', 'A', undefined, 'A']);
+    assert.deepEqual(state.reads, ['A']);
+    assert.deepEqual((await read(result.blob)).map(e => e.card.book?.name), ['A', undefined, 'A']);
+    assert.equal(state.started, 2);
+});
+
+test('missing or mismatched worker book state never silently drops a requested book', async t => {
+    const { state, run } = sharedBooks(t, 'AA');
+    state.intercept = data => {
+        const message = structuredClone(data);
+        if (state.jobs === 2) message.reuseBook = 'B';
+        void globalThis.onmessage({ data: message });
+        return true;
+    };
+    await assert.rejects(run(), { message: 'workerFail' });
+    state.intercept = data => {
+        const message = structuredClone(data);
+        delete message.book;
+        message.reuseBook = 'A';
+        void globalThis.onmessage({ data: message });
+        return true;
+    };
+    await assert.rejects(run(), { message: 'workerFail' });
+});
 
 test('a silent change on rereading a book stops the ZIP, and retry starts with a fresh digest', async t => {
     const { run, state } = sharedBooks(t, 'AABAC');

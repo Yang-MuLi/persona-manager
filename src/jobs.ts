@@ -1,3 +1,4 @@
+import type { Book } from './lore.js';
 import type { Job, Output, Request } from './worker.js';
 
 // 只给可取消的读取设置截止时间。原生写入一旦开始，就要等宿主返回真实结果。
@@ -45,20 +46,45 @@ function newThread() {
     catch { throw new Error('workerFail'); }
 }
 
+// 只冻结读取后独立生成、即将连续共用的规范化书。主线程保留本次快照以便重试，
+// 后台才能按同一对象复用第一次收到的内容。原版数据和其他导出不受影响。
+function freezeBook(book: Book) {
+    for (const entry of book.entries) {
+        Object.freeze(entry.keys);
+        Object.freeze(entry.secondary_keys);
+        Object.freeze(entry.extensions);
+        Object.freeze(entry);
+    }
+    Object.freeze(book.entries);
+    Object.freeze(book.extensions);
+    Object.freeze(book);
+}
+
 // 批量备份逐张处理，复用同一条线程。超时或失败时彻底回收，晚到的结果不能串到下一张卡。
 export function imageBatch() {
     let thread: Worker | undefined;
     let previous: Blob | undefined;
-    const close = () => { thread?.terminate(); thread = previous = undefined; };
-    const save = async (job: Extract<Job, { kind: 'save' }>, signal: AbortSignal, keepImage = false) => {
+    let previousBook: Book | undefined;
+    const close = () => { thread?.terminate(); thread = previous = previousBook = undefined; };
+    const save = async (job: Extract<Job, { kind: 'save' }>, signal: AbortSignal, keepImage = false, keepBook = false) => {
         if (signal.aborted) throw new Error('cancel');
         thread ??= newThread();
         // 结构化克隆后线程内的 Blob 不再全等，在主线程核对同一个不可变对象。相同 URL 并不够。
         const reuseImage = previous === job.image;
-        previous = undefined;
+        // 同名重新读取也要重新传书。只有同一个已冻结快照、同一条仍在工作的线程能复用。
+        const reuseBook = !!job.archive && !!job.book && previousBook === job.book;
+        if (keepBook && job.archive && job.book && !reuseBook) freezeBook(job.book);
+        const request: Request = keepImage || reuseImage || keepBook || reuseBook
+            ? { ...job, keepImage, reuseImage, keepBook } : job;
+        if (reuseBook && job.book) {
+            request.reuseBook = job.book.name;
+            delete request.book;
+        }
+        previous = previousBook = undefined;
         try {
-            const output = await background(keepImage || reuseImage ? { ...job, keepImage, reuseImage } : job, signal, thread);
+            const output = await background(request, signal, thread);
             if (keepImage) previous = job.image;
+            if (keepBook && job.archive) previousBook = job.book;
             return output;
         } catch (e) { close(); throw e; }
     };

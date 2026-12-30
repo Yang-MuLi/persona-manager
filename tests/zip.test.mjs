@@ -75,6 +75,20 @@ test('ZIP stores exact PNGs by reference and writes portable UTF-8 names, CRCs a
     assert.throws(() => archive.add('late.png', file, checksum), { message: 'archiveLimit' });
 });
 
+test('ZIP preserves every directory offset across many short, long and duplicate UTF-8 names', async () => {
+    const archive = new PngArchive();
+    const assigned = [];
+    for (let i = 0; i < 1200; i++) {
+        if (i % 37 === 0) assert.throws(() => archive.add('字'.repeat(84) + '.png', file, checksum), { message: 'archiveLimit' });
+        const name = i % 3 ? '同名 🎐.png' : '字'.repeat(81) + String(i).padStart(8, '0') + '.png';
+        assigned.push(archive.add(name, file, checksum));
+    }
+    const entries = await inspect(archive);
+    assert.deepEqual(entries.map(e => e.name), assigned);
+    assert.ok(entries.every(e => e.data.equals(bytes)));
+    assert.equal(archive.finish(), archive.finish());
+});
+
 test('ZIP duplicate names account for NFC, case and explicit user suffixes', async () => {
     const archive = new PngArchive();
     const assigned = [];

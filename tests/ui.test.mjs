@@ -983,6 +983,118 @@ test('a completed plain search can be narrowed but never survives a new snapshot
     await check(['A'], 8);
 });
 
+test('name sort and tag filters reuse only completed full searches and preserve original ties', async t => {
+    const { ui } = setup(t, [
+        { name:'Case 2', body:'海图 aaa', tags:['风'] },
+        { name:'case 2', body:'海图', tags:['风'] },
+        { name:'Case 10', body:'海图 a' },
+        { name:'Guest', body:'other', tags:['风'] },
+    ]);
+    let scans = 0, hiddenTags = 0;
+    class Fuse {
+        static version = '7.1.0';
+        static config = { ignoreDiacritics:false };
+        constructor(rows) { this.rows = rows; }
+        search(term) {
+            scans++;
+            return this.rows.filter(r => r.user.body.includes(term)).map(item => ({ item, score:item.user.body.length }));
+        }
+    }
+    window.SillyTavern.libs.Fuse = Fuse;
+    const sort = new Control('select');
+    sort.id = 'persona_sort_order';
+    document.body.append(sort);
+    const check = async (names, expected) => {
+        await tick();
+        assert.deepEqual(ui.panel.querySelectorAll('.pmx-caption').map(n => n.querySelector('strong').textContent), names);
+        assert.equal(scans, expected);
+    };
+    const input = ui.panel.querySelector('.pmx-find').querySelector('input');
+    input.value = '海图';
+    input.dispatchEvent(Object.assign(new Event('input'), { isComposing:true }));
+    await tick();
+    assert.equal(scans, 0);
+    input.dispatchEvent(new Event('compositionend'));
+    await check(['case 2','Case 10','Case 2'], 1);
+    Object.defineProperty(ui.items[3].user, 'tags', { get() { hiddenTags++; return ['风']; } });
+    ui.tagFilter = ['风'];
+    ui.updateList();
+    await check(['case 2','Case 2'], 1);
+    assert.equal(hiddenTags, 0);
+    ui.panel.button('descending').click();
+    await check(['Case 2','case 2'], 1);
+    // The old input can finish a composition after the filter replaced its list.
+    input.value = 'old';
+    input.dispatchEvent(new Event('compositionend'));
+    assert.equal(ui.filter, '海图');
+    ui.tagFilter = [];
+    ui.updateList();
+    await check(['Case 10','Case 2','case 2'], 1);
+    ui.panel.button('ascending').click();
+    await check(['Case 2','case 2','Case 10'], 1);
+    assert.equal(hiddenTags, 0);
+    Fuse.config.ignoreDiacritics = true;
+    ui.panel.button('descending').click();
+    await check(['Case 10','Case 2','case 2'], 2);
+    Fuse.config.ignoreDiacritics = false;
+    ui.items = [{ ...ui.items[3], user:{ ...ui.items[3].user, body:'海图' } }];
+    ui.updateList();
+    await check(['Guest'], 3);
+});
+
+test('empty full searches can be sorted without rescanning, but a cleared search starts fresh', async t => {
+    const { ui } = setup(t, [{body:'sea'}]);
+    let scans = 0;
+    window.SillyTavern.libs.Fuse = class {
+        static version = '7.1.0';
+        search() { scans++; return []; }
+    };
+    ui.filter = 'missing';
+    ui.updateList();
+    await tick();
+    ui.panel.button('descending').click();
+    await tick();
+    assert.equal(scans, 1);
+    assert.ok(ui.panel.querySelector('.pmx-empty'));
+    const search = ui.panel.querySelector('.pmx-find').querySelector('input');
+    search.typeText('');
+    search.typeText('missing');
+    await tick();
+    assert.equal(scans, 2);
+});
+
+test('paging reuses the selected position until the selection or search results change', async t => {
+    const { ui } = setup(t, Array.from({ length: 80 }, (_, i) =>
+        ({ name:'Card '+i, body:i < 30 ? '海图' : '山城', tags:['游记'] })));
+    const probe = ui.items[60], id = probe.id;
+    let reads = 0;
+    Object.defineProperty(probe, 'id', { get() { reads++; return id; } });
+    ui.form = draft(ui.items[79]);
+    ui.tagFilter = ['游记'];
+    ui.pageSize = 5;
+    ui.draw(false, ui.form.id);
+    assert.equal(ui.page, 15);
+    const outside = () => ui.panel.className.includes('pmx-filtered-out');
+    assert.equal(outside(), false);
+    const before = reads;
+    ui.panel.button('previousPage').click();
+    ui.panel.button('previousPage').click();
+    assert.equal(reads, before);
+    assert.equal(outside(), false);
+    const search = ui.panel.querySelector('.pmx-find').querySelector('input');
+    search.typeText('海图');
+    await tick();
+    assert.equal(outside(), true);
+    ui.form = draft(ui.items[29]);
+    ui.updateEditor();
+    assert.equal(outside(), false);
+    search.typeText('山城');
+    await tick();
+    assert.equal(outside(), true);
+    search.typeText('');
+    assert.equal(outside(), false);
+});
+
 test('explicit name order outranks relevance across pages until the search is cleared', async t => {
     const { ui } = setup(t, ['海图 x', '海图', '海图 x y'].map(body => ({ body })));
     window.SillyTavern.libs.Fuse = class {

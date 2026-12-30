@@ -34,7 +34,7 @@ SillyTavern 的用户设定管理扩展。以酒馆原生 Persona 为数据源�
 - **聊天与保存**　切换聊天后，请等当前人设载入再同步。同步会改写本聊天中所有用户消息的姓名和头像。在确认框里核对姓名和头像文件名后再继续。酒馆通知聊天切换后，管理器会暂停同步，直到原生人设加载完成。若「保存并使用」期间切换了聊天，资料仍可保存，管理器会停止切换身份。若切换前姓名、描述、世界书或注入设置在别处有改动，管理器会保留独立的编辑，显示最新资料供核对。核对后可再点「切换身份」。复制中断后，请留在同一张副本上重试。若提示已保留头像草稿，点「保存」即可补传。若仍提示头像未确认，请在副本上补齐头像后再使用。
 - **同时编辑**　打开卡册时，使用中标记会跟随酒馆的身份切换，正在编辑的草稿留在原卡。改名和修改其他原生字段可能分步生效。遇到冲突请先复制草稿，再重新打开卡册核对。改名后如果刷新中断，请核对姓名再重试。原版恢复期间，只有姓名、还没有描述记录的卡会暂缓收藏和关联旧资料。旧资料仍可预览。请等恢复完成后再操作。看到「卡册已更新」时，先核对更新后的卡片，再点一次。若旧备份确实只有姓名，可先编辑并保存这张卡，补齐原版默认字段。
 - **全局工具**　右上角的滑杆按钮提供使用统计、PNG 批量备份、原版恢复、图片建卡、切换通知、多重关联、自动锁定与原版面板。Shift 点击顶部笑脸可以直接打开原版，其他扩展加在原版面板上的控件也可在这里使用。
-- **大卡册与大文件**　输入法选词结束后再搜索。大分页会随滚动加载更多卡片。读取较慢时点「取消读取」或按 Esc，当前草稿会保留。保存和写入操作开始后，请等酒馆返回结果。
+- **大卡册与大文件**　输入法选词结束后再搜索。在酒馆自带的 Fuse 7.1.0 下，完成全卡册的普通短词搜索后，按姓名排序或缩小筛选范围可以复用匹配结果。改词或刷新卡册后会重新匹配。大分页会随滚动加载更多卡片。读取较慢时点「取消读取」或按 Esc，当前草稿会保留。保存和写入操作开始后，请等酒馆返回结果。
 - **语言**　点右上角的地球图标，选择「跟随酒馆语言」「简体中文」或 English。支持方向键和回车，Esc 收起菜单。想加其他语言可看[语言包](#语言包)。
 - **注入设置**　可编辑提示位置、深度和消息角色。字数在本地显示，按「计算 Token」调用酒馆配置的分词器。分词器可能使用外部服务。
 
@@ -137,7 +137,9 @@ SillyTavern 的用户设定管理扩展。以酒馆原生 Persona 为数据源�
 
 在源码目录按下方 [Development](#development) 的命令构建。日常开发保留可读的 TypeScript 编译产物。打包时用锁定版本的 Terser 压缩临时副本，校验模块路径，并对安装版代码重跑测试。安装版无额外运行时依赖。
 
-卡册按需加载。64 KiB 以内且两边均不超过 512 像素的小型 PNG 可直接预览。小头像在不带世界书且正文、注释和标签合计不超过 16000 个 UTF-16 码元时也可直接导出。两种路径共用同一套校验。大图、头像转换、长正文及带书导出使用临时 Web Worker，任务结束或取消时释放。批量备份在后台逐张处理，复用同一个 Worker 和最近读取的立绘、世界书。浏览器仍需容纳生成的 ZIP。8 MiB 起的 PNG 在支持流式读取的浏览器中分段校验，支持 BYOB 时复用 512 KiB 的读取缓冲区。完整的卡片文本、解码位图与编码结果仍需单独的内存。
+卡册按需加载。64 KiB 以内且两边均不超过 512 像素的小型 PNG 可直接预览。小头像在不带世界书且正文、注释和标签合计不超过 16000 个 UTF-16 码元时也可直接导出。两种路径共用同一套校验。大图、头像转换、长正文及带书导出使用临时 Web Worker，任务结束或取消时释放。
+
+批量备份在后台逐张处理。相邻卡片共用同一份立绘或世界书时，Worker 可分别复用已校验的 PNG 片段和转好人称的世界书。重新读取的同名书会重新处理。每张卡仍各自写入正文、标签和取景信息。浏览器仍需容纳生成的 ZIP。8 MiB 起的 PNG 在支持流式读取的浏览器中分段校验，支持 BYOB 时复用 512 KiB 的读取缓冲区。完整的卡片文本、解码位图与编码结果仍需单独的内存。
 
 ## English
 
@@ -149,6 +151,7 @@ Extract the built `persona-manager` folder into your user's `data/default-user/e
 
 - Open the manager with the top smiley. Click a card to edit it or its arrows to switch. The check mark indicates the active identity. Save changes explicitly. When the gallery is empty, the first new persona becomes active. Language, layout, page size and name order are local to the browser and site. Favorites belong to your account.
 - The gallery waits for IME composition to finish and progressively renders large pages. For slow reads, use Cancel loading or Esc to keep the current draft. Let saves finish once writing has started.
+- With SillyTavern's bundled Fuse 7.1.0, sorting by name or narrowing the filters can reuse the last full-gallery search for short, plain terms. Changing the query or refreshing the gallery triggers a new search.
 - Colors follow SillyTavern's theme variables as they change. Buttons and selections draw from the quote color, and the active check mark uses the underline color. When blur is disabled, a matching tint improves legibility over chat text. Custom CSS that targets only a particular native panel may need an additional selector for the manager.
 - **Expand editor** asks before discarding unapplied text via Esc or ×. **Cancel** drops the expanded edit and **Apply** brings it back to the draft. Undo every change to re-enable export. Saving an existing card preserves the current search, favorites and tag filters. Renaming can move the selected card to another page.
 - Choose **Change photo** or **Tools & settings → New from photo** to pick a PNG, JPEG or WebP. Click to position the square, drag it or its corners, or use the slider. Arrow keys move the frame, + and − resize it, and Shift accelerates adjustments. **Use avatar** updates the draft. Save the persona to upload. **Reframe** reuses the artwork. Apply the same frame to restore a portrait changed elsewhere. If the current portrait differs or cannot be checked, review the preview and save.
@@ -162,7 +165,7 @@ Extract the built `persona-manager` folder into your user's `data/default-user/e
 - Backup warnings use the same duplicate numbers as the gallery, with the title and lorebook name when available. If the page detects a relevant change during backup, it stops and asks you to retry.
 - When an avatar supplies the card image, the backup records its ETag or modification time and rechecks the headers before finishing, with up to four HEAD requests in flight. If another device replaces or removes a checked avatar, refresh and retry. Cards that use separate artwork or its full preview skip the avatar check.
 - These requests run only during backup. If the server lacks comparable headers or HEAD support, local change detection still works. Changes before the first read, after the check or with identical version information can go undetected. Wait for backup to finish before changing images elsewhere.
-- You can cancel while packing. Missing data is listed before you choose whether to download a partial archive marked `-partial`. One worker processes the cards sequentially. The browser must be able to hold the resulting ZIP, which uses stored PNG entries and supports up to 65,535 files and less than 4 GiB in total.
+- You can cancel while packing. Missing data is listed before you choose whether to download a partial archive marked `-partial`. A single worker processes cards in order. Adjacent cards sharing artwork or a lorebook can reuse verified PNG segments or the converted book. A fresh copy of a book is processed again even if its name matches. Each card keeps its own description, tags and crop. The browser must be able to hold the resulting ZIP, which uses stored PNG entries and supports up to 65,535 files and less than 4 GiB in total.
 - Import a PNG, select a character from the existing list, or drop one file into the manager. V1/V2/V3 PNG `chara` and `ccv3` text chunks are supported. The importer reads the name, portrait, description, optional personality, creator's notes and tags. It skips greetings, scenario, examples, system instructions and third-party payloads. Review text already embedded in the description. The optional `{{user}}` and `{{char}}` swap accepts mixed case and surrounding spaces. It applies to descriptions, personality, embedded lorebook text and both keyword lists. Export reverses it.
 - Cards marked V2 or V3 require a valid data object. Conflicting names prevent fallback to older notes and tags. The host may rewrite names or tags during character import. For older cards, prefer the original PNG and review these fields before sharing. Check legacy `<BOT>` and `<USER>` references when swapping perspective. The host may change names containing reserved filename characters. A downloaded PNG keeps the original name.
 - Expand **Creator's notes** to read or edit plain text separately from the native title and the persona description. Notes and tags are kept in the account's extension settings by avatar ID. Neither field is appended to the persona prompt or affected by placeholder swapping.

@@ -2,7 +2,7 @@ import { button, icon, make } from './dom.js';
 import { artwork, artUrl } from './art.js';
 import { api, favoriteIds, hasSameName, linkedPreferences, linkFlags, portrait, remember, sameNameNumbers, setSort, worlds, type Item } from './host.js';
 import { actions, bookButton, editorTools, reviewExtras, stateIcons, tools } from './management.js';
-import { isRestoreConflict, pendingExtras } from './connections.js';
+import { hasPendingExtras, isRestoreConflict } from './connections.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
 import type { Book } from './lore.js';
@@ -344,11 +344,13 @@ export function gallerySearch(items: Item[], byName = false, snapshot?: Album) {
             }
         }
         // 默认按相关性，分数相同保留卡册顺序。选定姓名排序时沿用已排好的输入顺序。
-        if (!hits.length) return plain;
+        if (!Fuse) return plain;
         if (!byName) hits.sort((a, b) => a.score - b.score);
         const rows = hits.map(({ item }) => originals.get(item) ?? item);
         // Fuse 7.1 单独给每张卡计分。只记住完整卡册最后一次普通搜索的结果引用，不保留索引。
-        if (snapshot?.rows === items && filtered && active() && sameFuse(key)) snapshot.last = { text, byName, rows, key };
+        if (snapshot?.rows === items && filtered && active() && sameFuse(key)) {
+            snapshot.last = { text, order: byName ? snapshot.order : null, rows, key };
+        }
         return rows;
     };
     // 仅较重的连续键入需要等待。小卡册在同一事件循环内合并重复输入即可。
@@ -391,13 +393,15 @@ function focusPager(direction: 'prev' | 'next', prev: HTMLButtonElement, next: H
 // 酒馆刷新后会给出新数组。仅复用上一次完整排序，筛选时仍读取最新的收藏和标签。
 type Album = {
     order: Library['order']; rows: Item[];
-    last?: { text: string; byName: boolean; rows: Item[]; key: unknown[] };
+    last?: { text: string; order: Library['order'] | null; rows: Item[]; key: unknown[] };
 };
 const nameOrder = new WeakMap<Item[], Album>();
 function orderedRows(items: Item[], order: Library['order'], include?: (item: Item) => boolean) {
     const cached = nameOrder.get(items);
     if (cached?.order === order) return include ? cached.rows.filter(include) : cached.rows;
-    const rows = include ? items.filter(include) : items.slice();
+    // 切换方向时沿用上一次排好的行。稳定排序保留同名项的原始先后。
+    const source = cached?.rows ?? items;
+    const rows = include ? source.filter(include) : source.slice();
     const direction = order === 'asc' ? 1 : -1;
     rows.sort((a, b) => direction * compareNames(a.user.name, b.user.name));
     if (!include) nameOrder.set(items, { order, rows });
@@ -490,9 +494,9 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
     const include = s.starred || matchTags
         ? (item: Item) => (!s.starred || s.favorite.has(item.id)) && (!matchTags || matchTags(item))
         : undefined;
-    const items = orderedRows(s.items, s.order, include);
-    const snapshot = nameOrder.get(s.items);
-    const numbers = sameNameNumbers(s.items);
+    let source: Item[] | undefined = s.items;
+    const numbers = sameNameNumbers(source);
+    let items: Item[] | undefined;
     let matching: ReturnType<typeof gallerySearch> | undefined;
     const visible = new Map<string, ReturnType<typeof tile>>();
     const updateActive = (previous: string) => {
@@ -504,7 +508,16 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
         const ctx = api();
         for (const card of visible.values()) card.updateLocks(ctx);
     };
-    let results = items;
+    let results = source;
+    // 保存后定位、翻页和分批追加都要判断所选卡是否仍在结果里。只记住这一张的位置。
+    let located: string | undefined, position = -1;
+    const locate = (id: string) => {
+        if (located !== id) {
+            position = results.findIndex(item => item.id === id);
+            located = id;
+        }
+        return position;
+    };
     let marked: HTMLElement | undefined;
     let timer = 0, revision = 0, frame = 0;
     let observer: IntersectionObserver | undefined;
@@ -529,8 +542,7 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
             marked = current;
         }
         const filtered = Boolean(s.filter.trim() || s.starred || filteredByTags);
-        s.panel.classList.toggle('pmx-filtered-out', Boolean(id && filtered && !current) &&
-            !results.some(item => item.id === id));
+        s.panel.classList.toggle('pmx-filtered-out', !!id && filtered && !current && locate(id) < 0);
     };
     const paint = () => {
         stopReveal();
@@ -543,7 +555,7 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
         marked = undefined;
         const pages = Math.max(1, Math.ceil(results.length / s.pageSize));
         // 保存后按实际搜索结果定位。改名可能换页，移除所筛标签则只显示筛选外提示。
-        const target = reveal && reveal === s.form.id ? results.findIndex(item => item.id === reveal) : -1;
+        const target = reveal && reveal === s.form.id ? locate(reveal) : -1;
         const saved = target >= 0 ? reveal : undefined;
         reveal = undefined;
         if (target >= 0) s.page = Math.floor(target / s.pageSize);
@@ -613,12 +625,16 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
     const dispose = () => {
         stopReveal();
         ++revision;
+        // 旧输入框可能迟到一个 compositionend。断开它和卡册的联系，同时释放本次搜索的索引。
+        if (source && s.abort.signal.aborted) nameOrder.delete(source);
+        source = matching = undefined;
         clearTimeout(timer);
         observer?.disconnect();
         covers?.disconnect();
         observer = undefined;
     };
     const query = (delay: boolean) => {
+        if (!source) return;
         stopReveal();
         const token = ++revision;
         const valid = () => token === revision && !s.abort.signal.aborted;
@@ -627,17 +643,27 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
         if (!text && nameSorted.delete(s)) matching = undefined;
         const finish = (rows: Item[]) => {
             results = rows;
+            located = undefined;
             group.removeAttribute('aria-busy');
             group.inert = false;
             paint();
         };
         const byName = nameSorted.has(s);
+        const snapshot = nameOrder.get(source);
         const previous = snapshot?.last;
-        if (previous && previous.text === text && previous.byName === byName && snapshot.order === s.order && sameFuse(previous.key)) {
+        const sameRanking = previous?.order === null && snapshot?.order === s.order;
+        if (previous && previous.text === text && (byName || sameRanking) && sameFuse(previous.key)) {
+            if (byName && previous.order !== s.order) {
+                // 按姓名重排时从卡册取出命中项，同名卡不能沿用相关性排序。最后才按当前收藏和标签缩小范围。
+                const hits = new Set(previous.rows);
+                previous.rows = orderedRows(source, s.order, item => hits.has(item));
+                previous.order = s.order;
+            }
             finish(include ? previous.rows.filter(include) : previous.rows);
             return;
         }
         if (snapshot) delete snapshot.last;
+        if (!items) results = items = orderedRows(source, s.order, include);
         if (!text || !items.length) { finish(items); return; }
         observer?.disconnect();
         observer = undefined;
@@ -645,7 +671,7 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
         group.inert = true;
         group.setAttribute('aria-busy', 'true');
         if (matching && !sameFuse(matching.key)) matching = undefined;
-        const engine = matching ??= gallerySearch(items, byName, snapshot);
+        const engine = matching ??= gallerySearch(items, byName, nameOrder.get(source));
         const begin = () => {
             if (!valid()) return;
             void engine.run(text, valid).then(rows => {
@@ -666,7 +692,7 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
         if (!group.inert) paint();
     };
     const input = (event: Event) => {
-        if (s.filter === search.value) return;
+        if (!source || s.filter === search.value) return;
         restore = undefined;
         reveal = undefined;
         s.filter = search.value;
@@ -1079,17 +1105,20 @@ export function drawEditor(s: Library) {
     const outside = make('p', 'pmx-muted pmx-filter-note', s.tr('outsideFilter'));
     outside.setAttribute('role', 'status');
     scroll.append(outside, identity(s));
-    if (f.id && isRestoreConflict(api(), f.id)) {
-        const notice = make('div', 'pmx-line pmx-wrap');
-        notice.append(make('p', 'pmx-warning pmx-fill', s.tr('restoreConflict')),
-            button(s.tr('reviewRestore'), () => s.reviewRestored(), 'note'));
-        scroll.append(notice);
-    }
-    if (f.id && pendingExtras(api()).some(row => row.id === f.id)) {
-        const notice = make('div', 'pmx-line pmx-wrap');
-        notice.append(make('p', 'pmx-warning pmx-fill', s.tr('unlinkedExtras')),
-            button(s.tr('reviewExtras'), () => reviewExtras(s), 'note'));
-        scroll.append(notice);
+    if (f.id) {
+        const ctx = api();
+        if (isRestoreConflict(ctx, f.id)) {
+            const notice = make('div', 'pmx-line pmx-wrap');
+            notice.append(make('p', 'pmx-warning pmx-fill', s.tr('restoreConflict')),
+                button(s.tr('reviewRestore'), () => s.reviewRestored(), 'note'));
+            scroll.append(notice);
+        }
+        if (hasPendingExtras(ctx, f.id)) {
+            const notice = make('div', 'pmx-line pmx-wrap');
+            notice.append(make('p', 'pmx-warning pmx-fill', s.tr('unlinkedExtras')),
+                button(s.tr('reviewExtras'), () => reviewExtras(s), 'note'));
+            scroll.append(notice);
+        }
     }
     scroll.append(cardInfo(s));
     if (f.source) scroll.append(sourceOptions(s));

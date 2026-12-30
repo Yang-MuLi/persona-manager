@@ -131,18 +131,42 @@ export async function checkPhoto(blob: Blob): Promise<'png' | 'photo'> {
 }
 
 const encoder = new TextEncoder();
+const alphabet = encoder.encode('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/');
+
+function writeBase64(bytes: Uint8Array, output: Uint8Array, pos: number) {
+    const native = (bytes as Uint8Array & { toBase64?(): string }).toBase64;
+    if (native) {
+        // 每段为三字节的整倍数，只有末段需要补齐。
+        for (let i = 0; i < bytes.length; i += 12288, pos += 16384) {
+            encoder.encodeInto(native.call(bytes.subarray(i, i + 12288)), output.subarray(pos));
+        }
+        return;
+    }
+    // 旧浏览器也直接写入目标块，省去逐段构造二进制字符串和再复制 Base64 的开销。
+    let i = 0;
+    for (; i + 2 < bytes.length; i += 3) {
+        const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+        output[pos++] = alphabet[n >>> 18]!;
+        output[pos++] = alphabet[(n >>> 12) & 63]!;
+        output[pos++] = alphabet[(n >>> 6) & 63]!;
+        output[pos++] = alphabet[n & 63]!;
+    }
+    if (i < bytes.length) {
+        const two = i + 1 < bytes.length;
+        const n = (bytes[i]! << 8) | (two ? bytes[i + 1]! : 0);
+        output[pos++] = alphabet[n >>> 10]!;
+        output[pos++] = alphabet[(n >>> 4) & 63]!;
+        output[pos++] = two ? alphabet[(n & 15) << 2]! : 61; // =
+        output[pos] = 61;
+    }
+}
 
 function packet(person: Profile, book?: Book, frame?: BackupFrame): Uint8Array<ArrayBuffer> {
     const json = encoder.encode(JSON.stringify(forCharacter(person, book, frame)));
     if (json.length > maxEncoded * 0.75) throw new Error('tooMuchText');
     const output = new Uint8Array(18 + 4 * Math.ceil(json.length / 3));
     output.set([116, 69, 88, 116, 99, 104, 97, 114, 97, 0], 4); // tEXt + chara + NUL
-    // 每段为三字节的整倍数，直接写进最终 tEXt 块，避免在内存中拼整串 Base64。
-    for (let offset = 0, pos = 14; offset < json.length; offset += 12288, pos += 16384) {
-        const part = json.subarray(offset, offset + 12288) as Uint8Array & { toBase64?(): string };
-        const text = part.toBase64?.() ?? btoa(Reflect.apply(String.fromCharCode, null, part));
-        encoder.encodeInto(text, output.subarray(pos));
-    }
+    writeBase64(json, output, 14);
     const view = new DataView(output.buffer);
     view.setUint32(0, output.length - 12);
     view.setUint32(output.length - 4, checksum(view, 4, output.length - 4));
@@ -323,13 +347,8 @@ async function verifyRows(data: Blob | Block, { pixels, rowBytes, height }: Layo
     if (decoded !== expected) throw new Error('badPng');
 }
 
-function compose(layout: Layout, source: Block | Blob, input = source) {
-    const { spans, bytes, width, height, prefixCrc, endCrc } = layout;
-    const total = source instanceof Uint8Array ? source.length : source.size;
-    const part = (start: number, end: number) => source instanceof Uint8Array ?
-        source.subarray(start, end) : source.slice(start, end);
-    const pictures = spans.map(([start, end]) => part(start, end));
-    const tail = part(total - 12, total);
+// 批量备份只缓存写卡和尺寸核对函数。保留下方两处分支调用，避免压缩器内联后又让闭包留住验图用的原始字节。
+function cardWriter({ bytes, width, height, prefixCrc, endCrc }: Layout, pictures: BlobPart[], tail: BlobPart) {
     const matches = (frame: Pick<BackupFrame, 'width' | 'height'>) => frame.width === width && frame.height === height;
     function save(profile: Profile, book?: Book, frame?: BackupFrame): Output {
         if (frame && !matches(frame)) throw new Error('artMissing');
@@ -344,6 +363,20 @@ function compose(layout: Layout, source: Block | Blob, input = source) {
     function image(profile?: Profile, book?: Book, frame?: BackupFrame) {
         return profile ? save(profile, book, frame).png : new Blob([...pictures, tail], { type: 'image/png' });
     }
+    return { matches, save, image };
+}
+
+function compose(layout: Layout, source: Block | Blob, input = source) {
+    const total = source instanceof Uint8Array ? source.length : source.size;
+    // 只用刚从同一 Blob 读出的字节。净图不超过原文件的四分之一时，复制一次供副本共享。
+    const detach = source instanceof Blob && input instanceof Uint8Array && (layout.bytes + 12) * 4 <= total;
+    const data = detach ? input : source;
+    const part = (start: number, end: number) => data instanceof Uint8Array ?
+        data.subarray(start, end) : data.slice(start, end);
+    const pictures = layout.spans.map(([start, end]) => part(start, end));
+    const { matches, save, image } = detach
+        ? cardWriter(layout, [new Blob(pictures)], input.slice(-12))
+        : cardWriter(layout, pictures, part(total - 12, total));
     async function verifyPixels() {
         if (layout.rowBytes && typeof DecompressionStream === 'function') {
             return verifyRows(input, layout);

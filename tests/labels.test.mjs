@@ -28,7 +28,7 @@ function setup(t, extra = [], files = {}, preference) {
         assert.equal(options.redirect, 'error');
         const id = url.href.slice(folder.href.length, -5);
         if (!Object.hasOwn(data, id)) return new Response(null, { status: 404 });
-        const payload = data[id];
+        const payload = await data[id];
         return typeof payload === 'string' ? new Response(payload) : Response.json(payload);
     });
     return { writes, requests, ids: () => requests.map(url => url.slice(folder.href.length, -5)) };
@@ -60,6 +60,55 @@ test('first use follows the host, manual selection and auto are local even with 
     assert.equal(following.current, 'en');
     assert.deepEqual(writes.map(pair => pair[1]), ['en', 'auto']);
     assert.equal(writes[0][0], writes[1][0]);
+});
+
+test('bundled Chinese starts with the index and English and never double-fetches', async t => {
+    const index = Promise.withResolvers(), en = Promise.withResolvers();
+    const { ids, writes } = setup(t, [], { index: index.promise, en: en.promise });
+    const request = Translations.open('ZH_cn');
+    const started = ids().sort();
+    index.resolve(builtins);
+    en.resolve(english);
+    const words = await request;
+    assert.deepEqual(started, ['en', 'index', 'zh-cn']);
+    assert.equal(words.current, 'zh-cn');
+    assert.equal(words.choice, 'auto');
+    assert.deepEqual(writes, []);
+    await words.choose('en', 'zh-cn', signal);
+    await words.choose('auto', 'zh-cn', signal);
+    assert.deepEqual(ids().sort(), started);
+});
+
+test('community locale waits for allowlist but runs alongside slow English without guessing a Chinese variant', async t => {
+    const index = Promise.withResolvers(), en = Promise.withResolvers();
+    const { ids } = setup(t, [], { index: index.promise, en: en.promise, 'zh-tw': { brand: '測試' } });
+    const request = Translations.open('zh_TW');
+    const started = ids().sort();
+    index.resolve([...builtins, { id: 'zh-tw', name: '繁體中文' }]);
+    await new Promise(resolve => setImmediate(resolve));
+    const afterIndex = ids().sort();
+    en.resolve(english);
+    const words = await request;
+    assert.deepEqual(started, ['en', 'index']);
+    assert.deepEqual(afterIndex, ['en', 'index', 'zh-tw']);
+    assert.equal(words.text('brand'), '測試');
+    assert.equal(words.text('body'), english.body);
+    assert.deepEqual(ids().sort(), afterIndex);
+});
+
+test('pinned English skips Chinese even on a Chinese host and failed startup can retry', async t => {
+    const { ids } = setup(t, [], {}, 'en');
+    const fetch = globalThis.fetch;
+    let fail = true;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        if (url.href.endsWith('/en.json') && fail) { fail = false; throw new Error('offline'); }
+        return fetch(url, options);
+    });
+    await assert.rejects(Translations.open('zh-cn', 'zh'), /offline/);
+    const words = await Translations.open('zh-cn', 'zh');
+    assert.equal(words.current, 'en');
+    assert.equal(words.choice, 'en');
+    assert.deepEqual(ids().sort(), ['en', 'index', 'index']);
 });
 
 test('legacy zh is read once without requesting host saves and both languages are reused', async t => {

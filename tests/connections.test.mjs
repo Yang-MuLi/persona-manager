@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chatLoading, checkRestore, connectedIds, connectionConflicts, guardRestore, isRestoreConflict, onChatReady, pendingExtras, reconcileOwners, recoverExtras, reviewRestore, stillSameChat, unconfirmedSelection, watchConnections } from '../dist/connections.js';
+import { chatLoading, checkRestore, connectedIds, connectionConflicts, guardRestore, hasPendingExtras, isRestoreConflict, onChatReady, pendingExtras, reconcileOwners, recoverExtras, reviewRestore, stillSameChat, unconfirmedSelection, watchConnections } from '../dist/connections.js';
 import { activate, current, duplicate, favoriteIds, forgetFavorite, getItem, remember, remove, storePerson, syncCardInfo, toggleLock } from '../dist/host.js';
 import { watchArtwork } from '../dist/main.js';
 import { artwork, linkArtwork } from '../dist/art.js';
@@ -9,6 +9,70 @@ import { actions, editorTools } from '../dist/management.js';
 import { Library } from '../dist/library.js';
 
 const reusable = 'Traveler (Persona).png';
+test('pending indicators use only the current card and stop at the first eligible record', () => {
+    const prefs = {}, ctx = { extensionSettings: { personaManager: prefs } };
+    assert.equal(hasPendingExtras(ctx), false);
+    const first = { favorite: true }, second = { token: 'two' };
+    let unrelated = 0;
+    const rows = prefs.unlinked = {
+        empty: [null, 1, 'x', []], wrong: true, [reusable]: [null, first, second],
+        get more() { unrelated++; return [second]; },
+    };
+    assert.equal(hasPendingExtras(ctx, reusable), true);
+    assert.equal(hasPendingExtras(ctx, 'unknown'), false);
+    assert.equal(hasPendingExtras(ctx), true);
+    assert.equal(unrelated, 0);
+    assert.deepEqual(pendingExtras(ctx), [{ id: reusable, entry: first }, { id: reusable, entry: second }, { id: 'more', entry: second }]);
+    assert.equal(unrelated, 1);
+    rows[reusable].length = 0;
+    assert.equal(hasPendingExtras(ctx, reusable), false);
+    assert.equal(hasPendingExtras(ctx), true);
+    delete rows.more;
+    assert.equal(hasPendingExtras(ctx), false);
+});
+
+test('pending checks agree with review for own enumerable IDs, duplicates and replaced lists', () => {
+    const prefs = {}, ctx = { extensionSettings: { personaManager: prefs } };
+    const entry = { cardInfo: { notes: 'kept' } };
+    const rows = Object.create({ inherited: [entry] });
+    Object.defineProperty(rows, 'hidden', { value: [entry] });
+    Object.defineProperty(rows, '__proto__', { enumerable: true, value: [entry, entry] });
+    for (const data of [rows, { constructor: [entry] }, null, {}, { '': [{}] }]) {
+        prefs.unlinked = data;
+        const list = pendingExtras(ctx);
+        assert.equal(hasPendingExtras(ctx), !!list.length);
+        for (const id of ['inherited', 'hidden', '__proto__', 'constructor', '']) {
+            assert.equal(hasPendingExtras(ctx, id), list.some(row => row.id === id));
+        }
+    }
+});
+
+test('single-card checks only build a favorite index on a real ownership change', () => {
+    let scans = 0;
+    const favorites = ['one.png', reusable, 'two.png', 'one.png'];
+    Object.defineProperty(favorites, Symbol.iterator, { value() {
+        scans++;
+        return Array.prototype.values.call(this);
+    } });
+    const prefs = { favorites, owners: { [reusable]: 'owned' }, cardInfo: { [reusable]: { notes: 'N' } } };
+    const ctx = { extensionSettings: { personaManager: prefs }, powerUserSettings: {
+        personas: { [reusable]: 'A' }, persona_descriptions: { [reusable]: { pmxIdentity: 'owned' } },
+    } };
+    reconcileOwners(ctx, [reusable], 'write');
+    assert.equal(scans, 0);
+    assert.equal(prefs.favorites, favorites);
+    ctx.powerUserSettings.persona_descriptions[reusable] = { pmxIdentity: 'other' };
+    reconcileOwners(ctx, [reusable], 'verify');
+    assert.equal(scans, 1);
+    assert.deepEqual(prefs.favorites, ['one.png', 'two.png']);
+    assert.equal(pendingExtras(ctx)[0].entry.favorite, true);
+    ctx.powerUserSettings.persona_descriptions[reusable] = { pmxIdentity: 'owned' };
+    reconcileOwners(ctx, [reusable], 'verify');
+    assert.deepEqual(prefs.favorites, ['one.png', 'two.png', reusable]);
+    assert.deepEqual(prefs.cardInfo[reusable], { notes: 'N' });
+    assert.equal(hasPendingExtras(ctx), false);
+});
+
 test('owner cleanup publishes one ordered favorite list, leaving unrelated links intact', () => {
     const ids = Array.from({ length: 120 }, (_, i) => i + ' (Persona).png');
     let favorites = [ids[7], 'photo.png', ...ids], writes = 0;

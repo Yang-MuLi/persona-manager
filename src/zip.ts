@@ -29,6 +29,9 @@ export class PngArchive {
     private readonly stamp: number;
     private readonly parts: BlobPart[] = [];
     private readonly directory: Uint8Array<ArrayBuffer>[] = [];
+    private page = new Uint8Array(0);
+    private used = 0;
+    private count = 0;
     private readonly next = new Map<string, number>();
     private offset = 0;
     private directoryBytes = 0;
@@ -37,7 +40,7 @@ export class PngArchive {
     constructor(stamp = new Date()) { this.stamp = dosTime(stamp); }
 
     add(name: string, file: Blob, crc32: number): string {
-        if (this.result || this.directory.length >= 0xffff || file?.size >= max32) throw new Error('archiveLimit');
+        if (this.result || this.count >= 0xffff || file?.size >= max32) throw new Error('archiveLimit');
         if (!(file instanceof Blob) || !Number.isSafeInteger(file.size) || file.size <= 0 ||
             !Number.isInteger(crc32) || crc32 < 0 || crc32 > max32) throw new Error('badPng');
 
@@ -69,8 +72,14 @@ export class PngArchive {
         header.setUint16(26, encoded.length, true);
         local.set(encoded, 30);
 
-        const central = new Uint8Array(centralLength);
-        const record = new DataView(central.buffer);
+        // 数千个小目录项按页写入，避免收尾时为每张卡再创建一个独立的 Blob 片段。
+        if (this.used + centralLength > this.page.length) {
+            if (this.used) this.directory.push(this.page.subarray(0, this.used));
+            this.page = new Uint8Array(this.used ? 16384 : 1024);
+            this.used = 0;
+        }
+        const central = this.page.subarray(this.used, this.used + centralLength);
+        const record = new DataView(central.buffer, central.byteOffset, centralLength);
         record.setUint32(0, 0x02014b50, true);
         record.setUint16(4, 0x0314, true);
         central.set(local.subarray(4, 30), 6);
@@ -79,7 +88,8 @@ export class PngArchive {
         central.set(encoded, 46);
 
         this.parts.push(local, file);
-        this.directory.push(central);
+        this.used += centralLength;
+        this.count++;
         this.next.set(key, 2);
         if (base !== key) this.next.set(base, number);
         this.offset = offset;
@@ -89,7 +99,7 @@ export class PngArchive {
 
     finish(): Blob {
         if (this.result) return this.result;
-        const count = this.directory.length;
+        const count = this.count;
         if (!count) throw new Error('emptyBackup');
         const end = new Uint8Array(endLength);
         const view = new DataView(end.buffer);
@@ -98,8 +108,9 @@ export class PngArchive {
         view.setUint16(10, count, true);
         view.setUint32(12, this.directoryBytes, true);
         view.setUint32(16, this.offset, true);
-        this.result = new Blob([...this.parts, ...this.directory, end], { type: 'application/zip' });
+        this.result = new Blob([...this.parts, ...this.directory, this.page.subarray(0, this.used), end], { type: 'application/zip' });
         this.parts.length = this.directory.length = 0;
+        this.page = new Uint8Array(0);
         this.next.clear();
         return this.result;
     }

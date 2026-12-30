@@ -136,7 +136,8 @@ function cardWriter(digests: Map<string, string | null>) {
         return book;
     }
 
-    async function save({ id, user, world }: Item, art: ReturnType<typeof source>, signal: AbortSignal, next?: ReturnType<typeof source>) {
+    async function save({ id, user, world }: Item, art: ReturnType<typeof source>, signal: AbortSignal,
+        next?: ReturnType<typeof source>, nextWorld?: string) {
         const start = performance.now();
         let book = lastBook?.name === world ? lastBook : undefined;
         // 等书也会推迟图片解码。立绘有封面时，必须在封面截止之前知道原图能否使用。
@@ -145,11 +146,13 @@ function cardWriter(digests: Map<string, string | null>) {
         const encode = async (picture: Picture, include?: Book) => {
             const { image, spec } = picture;
             const original = spec && !picture.warning ? art : undefined;
+            const keepImage = original?.format === 'png' && next?.format === 'png' && next.key === original.key;
+            const keepBook = !!include && world === nextWorld;
             const output = await batch.save({
                 kind: 'save', image, person: user, fullResolution: !!spec,
                 archive: spec ? { frame: spec.frame } : {}, ...(include && { book: include }),
                 ...(spec && { expectedSize: spec.expectedSize }),
-            }, signal, original?.format === 'png' && next?.format === 'png' && next.key === original.key);
+            }, signal, keepImage, keepBook);
             // 下载成功的图片也可能缺块。等后台实际校验并写出卡片后，才让下一张复用原图。
             if (original && lastArt?.image !== image) lastArt = { key: original.key, format: original.format, image };
             return { output, picture, included: !!include };
@@ -293,7 +296,7 @@ export async function buildBackup(signal: AbortSignal, progress: Progress, check
                 verify(item);
                 const next = items[index + 1];
                 const { output, picture, included: withBook } = await boundedRead(control, local =>
-                    writer.save(item, originals.get(id), local, next && originals.get(next.id)));
+                    writer.save(item, originals.get(id), local, next && originals.get(next.id), next?.world));
                 check(signal);
                 verify(item);
                 if (output.crc32 === undefined) throw new Error('workerFail');

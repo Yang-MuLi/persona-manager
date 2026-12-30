@@ -2,7 +2,7 @@ import { confirmWrite, type SaveTarget } from './saves.js';
 import { normalizeBook, prepareNativeEntries, uniqueBook, type Book } from './lore.js';
 import { chatTarget, clearExtras, confirmSelection, connectedIds, connectionTarget, ensureDescription, guardRestore, isRestoreConflict, matchesInjection, matchesSelection, noteMatchingRows, readAvatar,
     reconcileOwners, selectedAvatar, unconfirmedSelection, verifyOwner } from './connections.js';
-import { cardExtras, imageLimit, placement, type Profile } from './profile.js';
+import { cardExtras, imageLimit, libraryExtras, placement, type Profile } from './profile.js';
 import { boundedRead, dataUrl } from './jobs.js';
 import type { Artwork } from './art.js';
 
@@ -148,11 +148,11 @@ export function remember(patch: Omit<Prefs, 'language'>, id?: string) {
 }
 
 // 读取时复制标签，避免草稿或副本直接改到已保存的数组。
-function readInfo(id: string, refs: Prefs['cardInfo']) {
+function readInfo(id: string, refs: Prefs['cardInfo'], parse = cardExtras) {
     const raw = refs && Object.hasOwn(refs, id) ? refs[id] : undefined;
     if (raw == null) return {};
     if (typeof raw !== 'object' || Array.isArray(raw)) return { limited: true };
-    return cardExtras(
+    return parse(
         Object.hasOwn(raw, 'notes') ? raw.notes : undefined,
         Object.hasOwn(raw, 'tags') ? raw.tags : undefined,
     );
@@ -216,7 +216,7 @@ const badName = /[<>\x00-\x1f]/;
 const displayText = (v: unknown) => typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : '';
 
 // 原版 JSON 恢复只检查外层结构。卡册和保存基线共用同一份显示规则，不把容错结果当成用户编辑。
-function nativeItem(id: string, rawName: unknown, desc: Details, refs?: Prefs['cardInfo']): Item {
+function nativeItem(id: string, rawName: unknown, desc: Details, extra?: ReturnType<typeof cardExtras>): Item {
     const name = displayText(rawName);
     const { position, depth, role } = placement(desc.position, desc.depth, desc.role);
     const user: Profile = {
@@ -232,8 +232,7 @@ function nativeItem(id: string, rawName: unknown, desc: Details, refs?: Prefs['c
         user.title.length > 300 || user.body.length > 256000 ||
         (desc.position != null && desc.position !== position) || (desc.depth != null && desc.depth !== depth) ||
         (desc.role != null && desc.role !== role)) item.invalid = true;
-    if (refs) {
-        const extra = readInfo(id, refs);
+    if (extra) {
         if (extra.limited) item.invalid = true;
         if (extra.notes) user.notes = extra.notes;
         if (extra.tags) user.tags = extra.tags;
@@ -277,9 +276,9 @@ export function getItem(id: string, ctx = api()): Item | undefined {
     return readItem(id, host, linkedPreferences(id, ctx).cardInfo);
 }
 
-function readItem(id: string, host: Context['powerUserSettings'], info?: Prefs['cardInfo']) {
+function readItem(id: string, host: Context['powerUserSettings'], info?: Prefs['cardInfo'], parse = cardExtras) {
     const details = host.persona_descriptions[id];
-    const item = nativeItem(id, host.personas[id], details ?? {}, info);
+    const item = nativeItem(id, host.personas[id], details ?? {}, info && readInfo(id, info, parse));
     ownersAtRead.set(item, details ?? null);
     return item;
 }
@@ -291,7 +290,7 @@ export function canActivate(item: Item) {
     const ctx = api(), host = ctx.powerUserSettings;
     const details = host.persona_descriptions[item.id];
     return !!details && typeof details.title === 'string' &&
-        !nativeItem(item.id, host.personas[item.id], { ...details, title: '' }, linkedPreferences(item.id, ctx).cardInfo).invalid;
+        !nativeItem(item.id, host.personas[item.id], { ...details, title: '' }, readInfo(item.id, linkedPreferences(item.id, ctx).cardInfo)).invalid;
 }
 
 export function list(): Item[] {
@@ -302,7 +301,8 @@ export function list(): Item[] {
     if (prefs && (prefs.owners || prefs.unlinked || prefs.illustrations || prefs.cardInfo || prefs.favorites?.length)) {
         reconcileOwners(ctx, ids, 'verify');
     }
-    return ids.map(id => readItem(id, ctx.powerUserSettings, prefs?.cardInfo));
+    const parse = prefs?.cardInfo && libraryExtras();
+    return ids.map(id => readItem(id, ctx.powerUserSettings, prefs?.cardInfo, parse));
 }
 // 1.20.1 的文件路由在 Express 解码后又调用一次 decodeURIComponent。
 // 只有文件名里的字面 % 要多保留一层，缩略图的查询参数仍只编码一次。

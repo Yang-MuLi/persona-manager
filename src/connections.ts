@@ -378,12 +378,24 @@ export async function checkRestore(ctx: Context, file: Blob, signal?: AbortSigna
     }
 }
 
+const validExtra = (entry: Unlinked) => !!entry && typeof entry === 'object' && !Array.isArray(entry);
+
+// 编辑器只关心正在看的这张卡，菜单只需知道是否有记录。打开清单时才展开全部资料。
+export function hasPendingExtras(ctx: Context, id?: string) {
+    const prefs = ctx.extensionSettings?.personaManager;
+    if (!prefs?.unlinked) return false;
+    if (id !== undefined) return Object.prototype.propertyIsEnumerable.call(prefs.unlinked, id) &&
+        waiting(prefs, id).some(validExtra);
+    return Object.keys(prefs.unlinked).some(key => waiting(prefs, key).some(validExtra));
+}
+
 export function pendingExtras(ctx: Context) {
     const prefs = ctx.extensionSettings?.personaManager;
-    if (!prefs) return [];
-    return Object.keys(prefs.unlinked ?? {}).flatMap(id => waiting(prefs, id)
-        .filter(entry => entry && typeof entry === 'object' && !Array.isArray(entry))
-        .map(entry => ({ id, entry })));
+    const rows: { id: string; entry: Unlinked }[] = [];
+    if (prefs?.unlinked) for (const id of Object.keys(prefs.unlinked)) {
+        for (const entry of waiting(prefs, id)) if (validExtra(entry)) rows.push({ id, entry });
+    }
+    return rows;
 }
 
 // 只有收到明确的原生删除或创建事件才沿用原版清理行为。停用期间错过的事件不能靠猜。
@@ -480,15 +492,18 @@ export function reconcileOwners(ctx: Context, changed?: string[], mode: 'startup
     const favorites = Array.isArray(prefs.favorites) ? prefs.favorites : [];
     const ids = changed ?? new Set([...Object.keys(prefs.owners ?? {}), ...Object.keys(prefs.cardInfo ?? {}),
         ...Object.keys(prefs.illustrations ?? {}), ...Object.keys(prefs.unlinked ?? {}), ...favorites]);
-    const starred = new Set(favorites);
+    // 卡片已有注释或立绘时不必查收藏。单卡核对最多查一次，批量核对才按需建索引。
+    let starred: Set<string> | undefined;
+    const stars = () => starred ??= new Set(favorites);
+    const isFavorite = changed?.length === 1 ? (id: string) => favorites.includes(id) : (id: string) => stars().has(id);
     let changedStars = false;
     for (const id of ids) {
         if (typeof id !== 'string') continue;
         const exists = Object.hasOwn(host.personas, id);
         const details = exists ? own(host.persona_descriptions, id) : undefined;
         const mark = nativeMark(details), token = owner(prefs, id);
-        const review = needsReview(prefs, id, details);
-        if (starred.has(id) || hasFields(prefs, id)) {
+        const review = prefs.restoreReview && needsReview(prefs, id, details);
+        if (hasFields(prefs, id) || isFavorite(id)) {
             // 老版未标记的普通头像仍按原有 ID 迁移。出厂 ID 由各账号共用，先由用户核对。
             const uncertain = token ? token !== mark || (details && differentOwner(prefs, id, host, details)) : mode !== 'write' &&
                 (id === stock || !!mark || (mode === 'startup' && !writable(details)));
@@ -506,7 +521,10 @@ export function reconcileOwners(ctx: Context, changed?: string[], mode: 'startup
                 if (typeof known === 'string' && known) entry.ownerName = known;
             }
             if (!exists && mode === 'verify') detached.add(entry);
-            if (starred.has(id)) entry.favorite = true;
+            if (stars().delete(id)) {
+                entry.favorite = true;
+                changedStars = true;
+            }
             if (Object.hasOwn(prefs.cardInfo ?? {}, id)) entry.cardInfo = prefs.cardInfo![id]!;
             if (Object.hasOwn(prefs.illustrations ?? {}, id)) entry.illustration = prefs.illustrations![id]!;
             const rows = waiting(prefs, id);
@@ -514,13 +532,13 @@ export function reconcileOwners(ctx: Context, changed?: string[], mode: 'startup
             if (!prefs.unlinked || typeof prefs.unlinked !== 'object' || Array.isArray(prefs.unlinked)) prefs.unlinked = {};
             put(prefs.unlinked, id, rows);
             drop(prefs, id);
-            if (starred.delete(id)) changedStars = true;
         } else if (token) {
             delete prefs.owners![id];
             if (prefs.ownerNames) delete prefs.ownerNames[id];
             if (mode === 'write' && token === mark && writable(details)) delete details.pmxIdentity;
         }
         // 这一轮已有结果，别把同 ID 的另一轮恢复或后续正常改名当作文件重叠。
+        if (!prefs.unlinked) continue;
         const queued = waiting(prefs, id);
         if (!queued.length) continue;
         if ((details && !restoreInProgress(restoreFile())) || mode === 'startup') for (const row of queued) {
@@ -539,10 +557,10 @@ export function reconcileOwners(ctx: Context, changed?: string[], mode: 'startup
             continue;
         }
         if (review) continue;
-        reattach(prefs, starred, id, matching, id, host.personas[id], details, mark);
+        reattach(prefs, stars(), id, matching, id, host.personas[id], details, mark);
         if (matching.favorite) changedStars = true;
     }
-    if (changedStars) prefs.favorites = [...starred];
+    if (changedStars) prefs.favorites = [...stars()];
 }
 
 function contact(ctx: Context): Connection | undefined {

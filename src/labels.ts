@@ -71,13 +71,22 @@ export class Translations {
     }
 
     static async open(host: string, legacy?: string) {
-        const [index, english] = await Promise.all([load('index').catch(() => null), load('en')]);
-        const words = new Translations(catalog(index), strings(english));
         let preferred = legacy === 'zh' ? 'zh-cn' : legacy;
         try { preferred = localStorage.getItem(storageKey) ?? preferred; }
         catch { /* 浏览器禁用站点存储时仍可切换语言。 */ }
-        const id = words.entries.find(item => item.id === preferred)?.id ?? 'auto';
-        try { await words.activate(id, host); }
+        // 内置简中肯定在清单里，可和英文同时请求。其他地区变体和社区包先等清单确认文件名。
+        const chinese = preferred === 'zh-cn' || ((!preferred || preferred === 'auto') && /^zh[-_]cn$/i.test(host));
+        const entries = load('index').catch(() => null).then(catalog);
+        const selected = entries.then(list => {
+            const choice = list.find(item => item.id === preferred)?.id ?? 'auto';
+            return { choice, id: choice === 'auto' ? match(list, host) : choice };
+        });
+        const translation = chinese ? load('zh-cn') : selected.then(({ id }) => id === 'en' ? null : load(id));
+        const [list, english, { choice, id }, data] = await Promise.all([
+            entries, load('en'), selected, translation.catch(() => null),
+        ]);
+        const words = new Translations(list, strings(english));
+        try { words.select(choice, id, id === 'en' ? words.english : strings(data, words.english)); }
         catch { words.choice = 'en'; } // 已卸载或损坏的语言包不能让整个面板打不开。
         return words;
     }
@@ -93,7 +102,15 @@ export class Translations {
             ? message + ' ' + this.text('artCleanupPending') : message;
     }
 
-    private async activate(choice: string, host: string, signal?: AbortSignal) {
+    private select(choice: string, id: string, messages: Pack) {
+        // 英文是缺词时的后备，只额外缓存最近一份译文，中英文反复切换不再请求文件。
+        if (id !== 'en') this.alternate = { id, messages };
+        this.current = id;
+        this.choice = choice;
+        this.messages = messages;
+    }
+
+    async choose(choice: string, host: string, signal: AbortSignal) {
         const id = choice === 'auto' ? match(this.entries, host) : choice;
         if (!this.entries.some(item => item.id === id)) throw new Error('langFail');
         let messages = this.messages;
@@ -104,17 +121,8 @@ export class Translations {
             }
             catch { throw new Error('langFail'); }
         }
-        if (signal?.aborted) throw new Error('cancel');
-        // 英文是缺词时的后备，只额外缓存最近一份译文，中英文反复切换不再请求文件。
-        if (id !== 'en') this.alternate = { id, messages };
-        this.current = id;
-        this.choice = choice;
-        this.messages = messages;
-    }
-
-    async choose(choice: string, host: string, signal: AbortSignal) {
-        await this.activate(choice, host, signal);
         if (signal.aborted) throw new Error('cancel');
+        this.select(choice, id, messages);
         // 保留旧版偏好作为首次打开时的默认值。包括 auto 在内的新选择不触发酒馆整份设置写入。
         try { localStorage.setItem(storageKey, choice); return true; }
         catch { return false; }

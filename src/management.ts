@@ -1,6 +1,6 @@
 import { button, icon, make, type Glyph } from './dom.js';
 import { api, current, linkedPreferences, links, type Lock } from './host.js';
-import { chatLoading, connectionConflicts, matchesSelection, pendingExtras, recoverExtras, selectionPending, stillSameChat } from './connections.js';
+import { chatLoading, connectionConflicts, hasPendingExtras, matchesSelection, pendingExtras, recoverExtras, selectionPending, stillSameChat } from './connections.js';
 import { artwork, artUrl } from './art.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
@@ -147,7 +147,7 @@ export function tools(s: Library) {
     backup.title = s.tr('backupTitle');
     group.append(fromList, fromImage, backup, nativeButton(s, 'restore', 'upload', pop),
         nativeButton(s, 'stats', 'stats', pop), classic);
-    if (pendingExtras(api()).length) group.append(button(s.tr('reviewExtras'), () => { pop.close(); reviewExtras(s); }, 'note'));
+    if (hasPendingExtras(api())) group.append(button(s.tr('reviewExtras'), () => { pop.close(); reviewExtras(s); }, 'note'));
     const prefs = make('div', 'pmx-stack pmx-settings');
     for (const key of Object.keys(switches) as (keyof typeof switches)[]) {
         const target = document.getElementById(switches[key]);

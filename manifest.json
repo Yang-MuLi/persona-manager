@@ -6,7 +6,7 @@
   "js": "dist/main.js",
   "css": "ui.css",
   "author": "Persona Manager contributors",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "hooks": {
     "activate": "mount",
     "disable": "unmount",

@@ -55,7 +55,10 @@ const valid = (x: unknown, options: number[], fallback: number): number =>
 
 // 常见汉字和可打印 ASCII 在 NFC 下不变。其它文字保留完整折叠过程，显示仍用第一个拼写。
 const basicTag = /^[\x20-\x7e\u3400-\u9fff]+$/;
-const foldedTag = (normalized: string) => normalized.toLowerCase().toUpperCase().normalize('NFC');
+function foldedTag(normalized: string) {
+    const folded = normalized.toLowerCase().toUpperCase();
+    return folded === normalized ? normalized : folded.normalize('NFC');
+}
 export function tagKey(value: string) {
     const text = value.trim();
     return basicTag.test(text) ? text.toUpperCase() : foldedTag(text.normalize('NFC'));
@@ -66,7 +69,23 @@ type Extras = { notes?: string; tags?: string[]; limited?: boolean };
 const invalidTag = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]|(?![\u200c\u200d])\p{Cf}/u;
 const visibleTag = /[^\p{Default_Ignorable_Code_Point}\s]/u;
 
-export function cardExtras(notes: unknown, tags: unknown): Extras {
+export function cardExtras(notes: unknown, tags: unknown) {
+    return parseExtras(notes, tags);
+}
+
+// 只在同一次读卡册时共用已验证的标签。每张卡的排序、去重、原始大小写和条数限制仍各自计算。
+export function libraryExtras() {
+    let cache: TagCache | undefined = { keys: new Map(), hits: 0 };
+    return (notes: unknown, tags: unknown) => {
+        // 前几百个标签几乎都不重复时，后面的卡直接校验，省下查表和散列长字符串的成本。
+        if (cache && cache.keys.size === cacheLimit && cache.hits < tagsLimit) cache = undefined;
+        return parseExtras(notes, tags, cache);
+    };
+}
+
+type TagCache = { keys: Map<string, string>; hits: number };
+const cacheLimit = 4 * tagsLimit;
+function parseExtras(notes: unknown, tags: unknown, cache?: TagCache): Extras {
     const result: Extras = {};
     if (notes != null) {
         if (typeof notes !== 'string' || notes.length > notesLimit) result.limited = true;
@@ -76,17 +95,22 @@ export function cardExtras(notes: unknown, tags: unknown): Extras {
     const seen = new Set<string>();
     const add = (value: unknown) => {
         if (typeof value !== 'string') { result.limited = true; return; }
-        const text = value.trim();
-        // 检查原字符串，避免 trim 把两端的控制符也悄悄吃掉。长度给尚未组合的重音留足空间。
-        if (text.length > 4 * tagLimit) { result.limited = true; return; }
-        // 纯可打印 ASCII 和常见汉字没有控制符。trim 去掉的字符仍要按原文检查。
-        const basic = basicTag.test(text);
-        if ((!basic || text !== value) && invalidTag.test(value)) { result.limited = true; return; }
-        if (!text) return;
-        if (!basic && !visibleTag.test(text)) { result.limited = true; return; }
-        const name = basic ? text : text.normalize('NFC');
-        if (name.length > tagLimit && (basic || characterCount(name) > tagLimit)) { result.limited = true; return; }
-        const key = basic ? name.toUpperCase() : foldedTag(name);
+        let name = value;
+        let key = cache && value.length <= 2 * tagLimit ? cache.keys.get(value) : undefined;
+        if (key === undefined) {
+            const text = value.trim();
+            // 检查原字符串，避免 trim 把两端的控制符也悄悄吃掉。长度给尚未组合的重音留足空间。
+            if (text.length > 4 * tagLimit) { result.limited = true; return; }
+            // 纯可打印 ASCII 和常见汉字没有控制符。trim 去掉的字符仍要按原文检查。
+            const basic = basicTag.test(text);
+            if ((!basic || text !== value) && invalidTag.test(value)) { result.limited = true; return; }
+            if (!text) return;
+            if (!basic && !visibleTag.test(text)) { result.limited = true; return; }
+            name = basic ? text : text.normalize('NFC');
+            if (name.length > tagLimit && (basic || characterCount(name) > tagLimit)) { result.limited = true; return; }
+            key = basic ? name.toUpperCase() : foldedTag(name);
+            if (cache && cache.keys.size < cacheLimit && name === value) cache.keys.set(name, key);
+        } else cache!.hits++;
         if (seen.has(key)) return;
         if (seen.size >= tagsLimit) { result.limited = true; return false; }
         seen.add(key);
@@ -209,6 +233,15 @@ export function selectText(card: Extract, includePersonality: boolean, swap: boo
     return swap ? turn(value) : value;
 }
 
+// Worker 只把即将连续使用的书预先转成角色视角。用弱引用识别这一份私有对象，
+// 普通书、再次读取的同名书和从 PNG 取回的书仍按原规则逐次转换。
+const prepared = new WeakSet<Book>();
+export function prepareBackupBook(book: Book): Book {
+    const result = orientBook(book, turn);
+    prepared.add(result);
+    return result;
+}
+
 export function forCharacter(person: Profile, book?: Book, frame?: BackupFrame) {
     const name = person.name.trim();
     if (!name) throw new Error('noName');
@@ -225,7 +258,7 @@ export function forCharacter(person: Profile, book?: Book, frame?: BackupFrame) 
             name, description: turn(person.body), personality: '', scenario: '', first_mes: '',
             mes_example: '', creator_notes: notes ?? '', system_prompt: '', post_history_instructions: '',
             alternate_greetings: [], tags: tags ?? [], creator: '', character_version: '',
-            ...(book ? { character_book: orientBook(book, turn) } : {}),
+            ...(book ? { character_book: prepared.has(book) ? book : orientBook(book, turn) } : {}),
             extensions: { personaManager: {
                 version: 1, caption: person.title,
                 ...(frame ? { backupFrame: frameOf(frame) } : {}),

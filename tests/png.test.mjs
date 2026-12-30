@@ -455,6 +455,31 @@ test('sliced Blob and copied PNG paths preserve only verified chunks, including 
     assert.throws(() => inspectPng(exact(plain),new Blob([])),{message:'badPng'});
 });
 
+test('small exports shed the large metadata backing a borrowed Blob, including subsequent ZIP entries', async () => {
+    const used = [];
+    class TrackingBlob extends Blob {
+        slice(start, end) { used.push([start, end]); return super.slice(start, end); }
+    }
+    const image = new TrackingBlob([png([tag('chara', { name: 'Old', description: '海'.repeat(90000) })])]);
+    const job = { kind: 'save', image, person: { ...emptyProfile(), name: 'New' }, archive: {} };
+    const doc = await readPng(image, job);
+    const first = await finishPng(job, doc), second = doc.save({ ...job.person, name: 'Other' });
+    assert.equal(used.length, 0);
+    for (const [file, name] of [[first, 'New'], [second, 'Other']]) {
+        const data = await file.png.arrayBuffer();
+        assert.equal(crc32(new Uint8Array(data)), file.crc32);
+        assert.equal(inspectPng(data).read().profile.name, name);
+        assert.deepEqual(Buffer.from(await inspectPng(data).image().arrayBuffer()), plain);
+    }
+    // Keep ordinary portraits shareable. An independent Blob still supplies the pixels being verified.
+    const portrait = new TrackingBlob([plain]);
+    await readPng(portrait, { ...job, image: portrait });
+    assert.ok(used.length > 0);
+    const invalid = Buffer.from(await image.arrayBuffer());
+    invalid[41] ^= 1;
+    await assert.rejects(inspectPng(await image.arrayBuffer(), new Blob([invalid])).verifyPixels(), { message: 'badPng' });
+});
+
 test('CRC agrees with zlib for odd offsets and lengths, and corruption inside pixel chunks is rejected', () => {
     for (let n=0; n<80; n++) {
         const payload=Buffer.from(Array.from({ length:n },(_,i)=>(i*59+n)%256));
@@ -480,6 +505,29 @@ test('Base64 writes match independent bytes at segment and padding boundaries', 
             assert.equal(inspectPng(await blob.arrayBuffer()).read().profile.body,p.body);
         }
     }
+});
+
+test('native and fallback encoders write identical UTF-8 card bytes without intermediate binary strings', async t => {
+    const proto = Uint8Array.prototype;
+    const saved = Object.getOwnPropertyDescriptor(proto, 'toBase64');
+    t.after(() => {
+        if (saved) Object.defineProperty(proto, 'toBase64', saved);
+        else delete proto.toBase64;
+    });
+    t.mock.method(globalThis, 'btoa', () => assert.fail('unexpected binary string'));
+    const sizes = [];
+    function native() { sizes.push(this.length); return Buffer.from(this).toString('base64'); }
+    for (const extra of ['', 'A', 'AB']) {
+        const person = { ...emptyProfile(), name: '河', body: '𠮷野🌊 {{user}}'.repeat(2700) + extra };
+        const encode = async value => {
+            Object.defineProperty(proto, 'toBase64', { configurable: true, value });
+            return Buffer.from(await inspect(plain).image(person).arrayBuffer());
+        };
+        const fallback = await encode(undefined);
+        assert.deepEqual(fallback, await encode(native));
+        assert.equal(inspect(fallback).read().profile.body, turn(person.body));
+    }
+    assert.ok(sizes.length > 3 && sizes.every(n => n <= 12288));
 });
 
 function jpeg(width, height, length=2, marker=0xc0) {
