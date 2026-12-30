@@ -855,17 +855,24 @@ export function watchConnections(warnMultiple?: Warn, warnStale?: Warn): () => v
             else loading.set(name, count - 1);
         }
         const before = previous, host = api(), now = snapshot(host);
-        previous = now?.name === name ? now : undefined;
-        if (previous) chatReady.get(events)?.(host);
+        // 旧聊天等头像时，新聊天可能已经就绪。迟到的回执只结清自己的等待，不能打断当前校验。
+        if (now && now.name !== name) return;
+        // 换了对象却仍挂着旧元数据时，这一帧也不能作为下次同名切换的依据。
+        if (!now || (before && now.target !== before.target && now.metadata === before.metadata)) {
+            previous = undefined;
+            cancel();
+            return;
+        }
+        previous = now;
+        chatReady.get(events)?.(host);
         const running = pending.get(events);
         // 原版重载同一聊天时会换掉元数据对象。只在正式重载事件后接续同一候选的校验。
-        if (running && previous && running.chat.target === previous.target && selectionFor(host) === running.id) {
-            running.chat = previous;
+        if (running && running.chat.target === now.target && selectionFor(host) === running.id) {
+            running.chat = now;
             return;
         }
         cancel();
-        if (!before || !now || !name || now.name !== name || before.name !== name ||
-            before.target === now.target || before.metadata === now.metadata) return;
+        if (!before || before.name !== name || before.target === now.target) return;
         const choice = selectionFor(host);
         // 原生选择或手选会提前更新 previous。等译文时同一聊天可能重载，换人或出现新选择才撤销提醒。
         if (Array.isArray(choice)) {

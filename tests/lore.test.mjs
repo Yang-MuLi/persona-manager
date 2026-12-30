@@ -507,11 +507,55 @@ test('entry scan depth accepts decimal commands and injection depth stays numeri
             const book = normalizeBook({ entries, scan_depth: 1.5 }, 'A');
             const expected = valid ? { scan_depth: Number(value) } : {};
             if (value === '-0.5' || value === '0x10') expected.scan_depth = Math.max(0, Number(value));
+            if (entries === native && value === -1) expected.scan_depth = 0;
             if (valid && typeof value === 'number') expected.depth = value;
             assert.deepEqual(book.entries[0].extensions, expected);
             assert.equal(book.scan_depth, undefined);
             assert.deepEqual(normalizeBook(clone(book), 'A'), book);
         }
+    }
+});
+
+test('a native negative scan limit stays at zero through repeated card normalization', () => {
+    for (const value of [-1, -0.5, -0, '-.5', -Number.MAX_SAFE_INTEGER, 0, 0.25, 12]) {
+        const entries = { 3: { uid: 3, key: ['key'], content: 'text', scanDepth: value } };
+        const book = normalizeBook({ entries, scan_depth: -1 }, 'A');
+        assert.deepEqual(book.entries[0].extensions, { scan_depth: Math.max(0, Number(value)) });
+        assert.equal(book.scan_depth, undefined);
+        assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+        assert.ok(Object.is(entries[3].scanDepth, value));
+    }
+});
+
+test('in-chat injection preserves numeric negative depths on both sides of a card round trip', () => {
+    for (const depth of [-Number.MAX_SAFE_INTEGER, -1, -0.5, 0, 1, 4]) {
+        for (const role of [0, 1, 2]) {
+            const fields = { position: 4, depth, role };
+            const native = { 2: { uid: 2, content: 'text', key: [], constant: true, ...fields } };
+            const card = [{ content: 'text', constant: true, extensions: fields }];
+            for (const entries of [native, card]) {
+                const book = normalizeBook({ entries }, 'A');
+                assert.deepEqual(book.entries[0].extensions, fields);
+                assert.deepEqual(normalizeBook(clone(book), 'A'), book);
+            }
+        }
+    }
+});
+
+test('invalid depth values never become a new in-chat position or loosen unrelated options', () => {
+    for (const value of [-(2 ** 53), 2 ** 53, Infinity, -Infinity, NaN, false, [], {}, '', ' ']) {
+        const fields = { position: 4, depth: value, role: -1, delay: -1 };
+        const native = { 1: { uid: 1, content: '', key: [], scanDepth: value, ...fields } };
+        const card = [{ content: '', extensions: { scan_depth: value, ...fields } }];
+        for (const entries of [native, card]) {
+            assert.deepEqual(normalizeBook({ entries }, 'A').entries[0].extensions, { position: 4 });
+        }
+    }
+    for (const position of [undefined, 0, 1, 3, '4', 5, 8]) {
+        const entries = [{ content: '', extensions: { position, depth: -1, scan_depth: -1 } }];
+        const ext = normalizeBook({ entries }, 'A').entries[0].extensions;
+        assert.equal(ext.depth, undefined);
+        assert.equal(ext.scan_depth, undefined);
     }
 });
 

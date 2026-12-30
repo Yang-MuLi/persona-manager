@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chatLoading, checkRestore, connectedIds, connectionConflicts, guardRestore, isRestoreConflict, pendingExtras, reconcileOwners, recoverExtras, reviewRestore, stillSameChat, unconfirmedSelection, watchConnections } from '../dist/connections.js';
+import { chatLoading, checkRestore, connectedIds, connectionConflicts, guardRestore, isRestoreConflict, onChatReady, pendingExtras, reconcileOwners, recoverExtras, reviewRestore, stillSameChat, unconfirmedSelection, watchConnections } from '../dist/connections.js';
 import { activate, current, duplicate, favoriteIds, forgetFavorite, getItem, remember, remove, storePerson, syncCardInfo, toggleLock } from '../dist/host.js';
 import { watchArtwork } from '../dist/main.js';
 import { artwork, linkArtwork } from '../dist/art.js';
@@ -1062,6 +1062,105 @@ test('ordinary chats, native prompts, manual choices, chat locks and exclusive c
     before = () => emit('persona', B);
     await go(1, null, '第二章');
     assert.deepEqual([count, state.selections, state.requests, state.saves], [0, [], [], 0]);
+});
+
+// 旧聊天先发 CHAT_CHANGED，等头像时被新聊天超车。精确控制回执，不依赖计时器。
+async function overlappingChats(t) {
+    const started = Promise.withResolvers(), resume = Promise.withResolvers(), ready = [];
+    const session = setup(t, name => {
+        if (name !== '序章') return;
+        started.resolve();
+        return resume.promise;
+    });
+    const { host, go, state, emit } = session;
+    const control = new AbortController();
+    onChatReady(host.eventSource, control.signal, ctx => ready.push(ctx.getCurrentChatId()));
+    t.after(() => control.abort());
+    const old = go(0, A, '序章');
+    await started.promise;
+    assert.equal(chatLoading(), true);
+    state.active = B;
+    await go(1, B, '新章');
+    await emit('persona', B);
+    assert.equal(chatLoading(), false);
+    return { ...session, ready, finish: async () => { resume.resolve(); await old; } };
+}
+
+for (const target of [0, 'garden']) {
+    test('an old avatar response cannot erase the next same-name handoff: ' + target, async t => {
+        const { host, state, go, finish, ready } = await overlappingChats(t);
+        const groupChat = typeof target === 'string';
+        if (groupChat) host.powerUserSettings.persona_descriptions[C].connections = [group(target)];
+        await finish();
+        assert.deepEqual(ready, ['新章']);
+        await go(target, groupChat ? null : C, '新章');
+        assert.equal(state.active, C);
+        assert.deepEqual(state.selections, [{ args: { mode: 'lookup' }, value: C }]);
+        assert.equal(state.requests.length, 1);
+        assert.deepEqual(host.chatMetadata, groupChat ? {} : { persona: C });
+        assert.deepEqual(ready, ['新章', '新章']);
+        assert.equal(state.saves, 0);
+    });
+}
+
+for (const manual of [false, true]) {
+    test('a late chat response respects a pending lock check and subsequent manual selection: ' + manual, async t => {
+        const { state, host, go, emit, finish, ready } = await overlappingChats(t);
+        const started = Promise.withResolvers(), result = Promise.withResolvers();
+        state.response = () => { started.resolve(); return result.promise; };
+        const switching = go(0, C, '新章');
+        await started.promise;
+        await finish();
+        assert.deepEqual(ready, ['新章', '新章']);
+        const signal = state.requests[0].init.signal;
+        assert.equal(signal.aborted, false);
+        if (manual) {
+            state.active = A;
+            await emit('persona', A);
+            assert.equal(signal.aborted, true);
+        }
+        result.resolve(Response.json([A, B, C]));
+        await switching;
+        assert.equal(state.active, manual ? A : C);
+        assert.deepEqual(state.selections.map(x => x.value), manual ? [] : [C]);
+        assert.deepEqual(host.chatMetadata, { persona: C });
+        assert.equal(state.requests.length, 1);
+    });
+}
+
+test('a late chat response cannot revive a handoff after leaving the conversation', async t => {
+    const { state, go, finish, ready } = await overlappingChats(t);
+    await go(null, null, '');
+    await finish();
+    await go(0, C, '新章');
+    assert.deepEqual(ready, ['新章', '新章']);
+    assert.equal(state.active, B);
+    assert.deepEqual(state.requests, []);
+});
+
+test('a changed target with old metadata cannot become the source of the next handoff', async t => {
+    const { state, host, go, emit } = setup(t, () => {});
+    host.characterId = 1;
+    await emit('chat', state.name);
+    await go(0, B);
+    assert.equal(state.active, A);
+    assert.deepEqual(state.requests, []);
+    await go(1, C);
+    assert.equal(state.active, C);
+    assert.equal(state.requests.length, 1);
+});
+
+test('a delayed completion leaves a manual selection intact on a same-chat reload', async t => {
+    const { state, go, emit, finish } = await overlappingChats(t);
+    state.active = A;
+    await emit('persona', A);
+    await finish();
+    await go(1, B, '新章');
+    assert.equal(state.active, A);
+    assert.deepEqual(state.requests, []);
+    await go(0, C, '新章');
+    assert.equal(state.active, C);
+    assert.equal(state.requests.length, 1);
 });
 
 test('different names, unlocked connections, active locks and stale event data are left to the host', async t => {

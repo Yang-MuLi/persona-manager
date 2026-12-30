@@ -50,6 +50,7 @@ function commandNumber(x: unknown) {
 // 1.20.2 的 WorldInfoBuffer.get 用数值比较和 slice 读取命令字符串。
 // 负数和 -0 都会在读消息前退出，丢掉它们会让词条意外继承全局深度。
 function scanDepth(x: unknown) {
+    if (x === 0) return 0;
     if (typeof x !== 'string' || !x.trim()) return nonnegative(x);
     const depth = Number(x);
     return Math.abs(depth) <= Number.MAX_SAFE_INTEGER ? Math.max(0, depth) : undefined;
@@ -219,6 +220,12 @@ function normalizeEntry(e: Row, id: number, native: boolean, original?: Row) {
             if (value == null) continue;
             const v = read(value);
             if (v !== undefined) extensions[field] = v;
+            else if (typeof value === 'number' && value < 0 && value >= -Number.MAX_SAFE_INTEGER) {
+                // 原生扫描器遇到负深度即停止。省略会继承全局深度，反而让关键词命中。
+                if (native && field === 'scan_depth') extensions.scan_depth = 0;
+                // 原生编辑器允许负注入深度。卡片往返都要保留它，改成 0 或默认 4 都会插入正文。
+                if (field === 'depth' && source.position === 4) extensions.depth = value;
+            }
         }
     }
     if (typeof e.case_sensitive === 'boolean') extensions.case_sensitive ??= e.case_sensitive;
