@@ -86,12 +86,7 @@ button.pmx-entry:hover, button.pmx-entry:focus-visible {
     #pmx-window :is(.pmx-primary, .pmx-message, .pmx-switch) { --pmx-ink: contrast-color(var(--pmx-fill)); }
 }
 #pmx-window::backdrop, #pmx-window .pmx-pop::backdrop {
-    background: var(--black30a, transparent);
-    -webkit-backdrop-filter: blur(calc(2 * var(--SmartThemeBlurStrength, 0px)));
-    backdrop-filter: blur(calc(2 * var(--SmartThemeBlurStrength, 0px)));
-}
-body.no-blur #pmx-window::backdrop, body.no-blur #pmx-window .pmx-pop::backdrop {
-    -webkit-backdrop-filter: none; backdrop-filter: none;
+    background: var(--black50a, transparent);
 }
 /* 快速界面关闭了毛玻璃，避免聊天原文透进面板，仍保留主题的色相和部分透明度。 */
 body.no-blur #pmx-window, body.no-blur #pmx-window .pmx-pop {
