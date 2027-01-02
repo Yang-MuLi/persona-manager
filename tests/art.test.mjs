@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { artwork, artUrl, avatarMatches, confirmAvatar, linkArtwork, readArtwork, storeWithArtwork } from '../dist/art.js';
+import { artThumbUrl, artwork, artUrl, avatarMatches, confirmAvatar, linkArtwork, readArtwork, storeWithArtwork } from '../dist/art.js';
 
 const id = 'face.png';
 const base = '/user/images/Persona-Manager/';
@@ -88,11 +88,14 @@ function setup(t, reply) {
 test('restored references are limited to local file IDs, known formats and bounded crops', () => {
     assert.equal(artUrl(saved), base + saved.key + '.jpg');
     assert.equal(artUrl(saved, true), base + saved.key + '-cover.png');
+    assert.equal(artThumbUrl(saved), undefined);
+    assert.equal(artThumbUrl({ ...saved, thumb: true }), base + saved.key + '-thumb.webp');
     assert.equal(artwork(id, { [id]: saved }), saved);
+    assert.equal(artwork(id, { [id]: { ...saved, thumb: true } })?.thumb, true);
     assert.equal(artwork(id, Object.create({ [id]: saved })), undefined);
     for (const change of [
         { key: '../other' }, { key: 'x'.repeat(32) }, { format: 'svg' }, { format: 'png?a' },
-        { width: 12289 }, { width: 5000, height: 5000 }, { height: NaN }, { scaled: 'false' },
+        { width: 12289 }, { width: 5000, height: 5000 }, { height: NaN }, { scaled: 'false' }, { thumb: 'true' },
         { crop: null }, ...[{ x: -1 }, { x: 711 }, { y: 1071 }, { size: 0 }, { size: 2.5 }]
             .map(part => ({ crop: { ...crop, ...part } })),
     ]) assert.equal(artwork(id, { [id]: { ...saved, ...change } }), undefined);
@@ -701,4 +704,23 @@ test('full-size reads skip covers and distinguish missing, cancelled and oversiz
     mode++;
     control.abort();
     await assert.rejects(readArtwork(saved, control.signal), { message: 'cancel' });
+});
+
+test('a generated webp thumbnail uploads alongside original and cover and rolls back cleanly on failure', async t => {
+    const { calls } = setup(t);
+    const pending = draft();
+    pending.source.thumb = new Blob(['thumb'], { type: 'image/webp' });
+    await storeWithArtwork(pending, async () => id);
+    const ref = artwork(id);
+    assert.equal(ref?.thumb, true);
+    assert.deepEqual(calls.map(c => c.op), ['upload', 'upload', 'upload', 'settings']);
+    assert.deepEqual(calls.slice(0, 3).map(c => c.path), [artUrl(ref), artUrl(ref, true), artThumbUrl(ref)]);
+    assert.deepEqual(calls.slice(0, 3).map(c => c.body.format), ['jpg', 'png', 'webp']);
+    assert.deepEqual(calls.slice(0, 3).map(c => Buffer.from(c.body.image, 'base64').toString()), ['original', 'cover', 'thumb']);
+
+    const fail = setup(t, (op, path, i) => i === 3 ? new Response('', { status: 503 }) : Response.json({ path }));
+    await assert.rejects(storeWithArtwork(pending, assert.fail), { message: 'artSaveFail' });
+    assert.deepEqual(fail.calls.map(c => c.op), ['upload', 'upload', 'upload', 'delete', 'delete']);
+    assert.deepEqual(fail.calls.slice(3).map(c => c.path), fail.calls.slice(0, 2).map(c => c.path));
+    assert.equal(artwork(id), undefined);
 });

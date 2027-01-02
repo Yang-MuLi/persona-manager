@@ -1,5 +1,5 @@
 import { button, icon, make } from './dom.js';
-import { artwork, artUrl } from './art.js';
+import { artThumbUrl, artwork, artUrl } from './art.js';
 import { api, favoriteIds, hasSameName, linkedPreferences, linkFlags, portrait, remember, sameNameNumbers, setSort, worlds, type Item } from './host.js';
 import { actions, bookButton, editorTools, reviewExtras, stateIcons, tools } from './management.js';
 import { hasPendingExtras, isRestoreConflict } from './connections.js';
@@ -25,11 +25,12 @@ function choice(name: string, checked: boolean, onChange: (input: HTMLInputEleme
     return wrap;
 }
 
-function picture(src: string, lazy = false) {
+function picture(src: string, lazy = false, lowPriority = false) {
     const img = make('img');
     img.alt = '';
     img.decoding = 'async';
     if (lazy) img.loading = 'lazy';
+    if (lowPriority) img.fetchPriority = 'low';
     img.onerror = () => { img.hidden = true; };
     if (src) img.src = src;
     return img;
@@ -136,7 +137,7 @@ export function textReader(original = '') {
     return (value: string) => value === displayed ? original : value;
 }
 
-// 列表中的 46px 小头像才用酒馆的缩略图。网格展示原卡图或独立的等比立绘。
+// 列表中的 46px 小头像走酒馆缩略图。网格对自定义立绘优先用 420px WebP 缩略图，无自定义立绘时保留清晰原图。
 function coverImage(s: Library, id: string, context: ReturnType<typeof api>, lazy?: IntersectionObserver) {
     const saved = artwork(id, linkedPreferences(id, context).illustrations ?? null);
     const native = portrait(id);
@@ -144,10 +145,10 @@ function coverImage(s: Library, id: string, context: ReturnType<typeof api>, laz
     const staged = s.form.id === id ? s.form.art : undefined;
     // 封面缺失时只回退到原生头像，避免滚动卡册时自动解码大幅原件。
     const candidates = s.grid
-        ? [staged?.url, saved && artUrl(saved, true), native]
+        ? [staged?.url, saved && artThumbUrl(saved), saved && artUrl(saved, true), native]
         : [staged && s.form.preview, thumb !== native && thumb, native];
-    const links = candidates.filter((url): url is string => !!url);
-    const image = picture('', true);
+    const links = candidates.filter((url, index, list): url is string => !!url && list.indexOf(url) === index);
+    const image = picture('', true, true);
     if (s.grid && lazy && !staged) {
         image.dataset.cover = links[0]!;
         lazy.observe(image);
@@ -449,8 +450,8 @@ export function drawList(s: Library, restore?: { top: number; count: number; pen
     tags.setAttribute('aria-pressed', String(filteredByTags));
     row.append(find, tags, fav, view);
     const group = make('div', 'pmx-items ' + (s.grid ? 'pmx-grid' : 'pmx-rows'));
-    // 浏览器的默认懒加载会预读好几屏。完整卡面只提前读取约一行。
-    const covers = s.items.length > 8 && typeof IntersectionObserver === 'function'
+    // 浏览器的默认懒加载会预读好几屏。完整卡面统一由可视区观察器按需触发，避免打开窗口首帧集中解码。
+    const covers = typeof IntersectionObserver === 'function'
         ? new IntersectionObserver((entries, self) => {
             for (const entry of entries) {
                 const img = entry.target as HTMLImageElement;
@@ -856,7 +857,20 @@ function identity(s: Library) {
     photo.classList.remove('pmx-icon');
     const face = make('div', 'pmx-face');
     face.append(icon('user'));
-    if (f.preview || f.id) face.append(picture(f.preview || portrait(f.id!), true));
+    if (f.preview) face.append(picture(f.preview, true));
+    else if (f.id) {
+        const native = portrait(f.id);
+        const thumb = portrait(f.id, true, api());
+        const links = thumb !== native ? [thumb, native] : [native];
+        const image = picture(links[0]!, true);
+        let position = 0;
+        image.onerror = () => {
+            const next = links[++position];
+            if (next) image.src = next;
+            else image.hidden = true;
+        };
+        face.append(image);
+    }
     const caption = make('span', '', s.tr('change'));
     caption.prepend(icon('photo'));
     photo.append(face, caption);

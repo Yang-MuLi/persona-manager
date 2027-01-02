@@ -54,8 +54,11 @@ function harness(t, width, height, failure) {
         }
         async convertToBlob(options) {
             assert.equal(closed, calls.length);
-            assert.equal(options.type, 'image/png');
+            assert.ok(options.type === 'image/png' || options.type === 'image/webp');
             if (failure === 'oversize') return { size: inputLimit + 1 };
+            if (options.type === 'image/webp') {
+                return new Blob([Buffer.from('RIFF\x12\0\0\0WEBPVP8 \x06\0\0\0thumb!', 'binary')], { type: 'image/webp' });
+            }
             const header = Buffer.alloc(13);
             header.writeUInt32BE(this.width);
             header.writeUInt32BE(this.height, 4);
@@ -77,16 +80,20 @@ function harness(t, width, height, failure) {
     return { send, calls, paints };
 }
 
-test('preparation returns oriented source dimensions, an uncropped preview and the real image format', async t => {
+test('preparation returns oriented source dimensions, an uncropped preview, a 420px webp thumb and the real image format', async t => {
     const { send, calls, paints } = harness(t, 900, 1600);
     for (const [image, format] of [[jpeg, 'jpg'], [webp, 'webp'], [plain, 'png']]) {
         const output = await send({ kind: 'prepare', image });
         assert.equal(output.error, undefined);
         assert.deepEqual([output.width, output.height, output.format], [900, 1600, format]);
         assert.equal(output.png.type, 'image/png');
+        assert.equal(output.thumb?.type, 'image/webp');
         assert.equal(calls.at(-1).image, image);
         assert.deepEqual(calls.at(-1).options, { imageOrientation: 'from-image' });
-        assert.deepEqual(paints.at(-1), { args: [0, 0, 576, 1024], quality: 'high' });
+        assert.deepEqual(paints.slice(-2), [
+            { args: [0, 0, 576, 1024], quality: 'high' },
+            { args: [0, 0, 236, 420], quality: 'high' },
+        ]);
     }
 });
 

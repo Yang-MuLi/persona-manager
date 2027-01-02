@@ -519,6 +519,31 @@ async function encodePng(canvas: OffscreenCanvas) {
     return png;
 }
 
+const thumbEdge = 420;
+function drawThumb(bitmap: ImageBitmap) {
+    const ratio = Math.min(1, thumbEdge / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * ratio));
+    const height = Math.max(1, Math.round(bitmap.height * ratio));
+    const canvas = new OffscreenCanvas(width, height);
+    const paint = canvas.getContext('2d', { colorSpace: 'srgb' });
+    if (!paint) return;
+    if (ratio < 1) paint.imageSmoothingQuality = 'high';
+    paint.drawImage(bitmap, 0, 0, width, height);
+    return canvas;
+}
+
+// 网格缩略图只用于快速浏览；浏览器不支持 WebP 编码或转出反而更大时静默跳过，保留原封面兜底。
+async function encodeThumb(canvas: OffscreenCanvas, originalSize: number, resized: boolean) {
+    try {
+        const thumb = await canvas.convertToBlob({ type: 'image/webp', quality: 0.84 });
+        if (!thumb?.size || thumb.type !== 'image/webp' || thumb.size > inputLimit) return;
+        if (!resized && thumb.size >= originalSize) return;
+        return thumb;
+    } catch {
+        return;
+    }
+}
+
 // 预览和框选都基于解码器已转正的原图。选框按原图像素传递，头像只重采样一次。
 export async function renderPhoto(job: PhotoJob, format: ImageFormat): Promise<Output> {
     const crop = job.kind === 'crop' ? job.crop : undefined;
@@ -526,14 +551,21 @@ export async function renderPhoto(job: PhotoJob, format: ImageFormat): Promise<O
         !Number.isInteger(crop.size) || crop.size < 1 || crop.x < 0 || crop.y < 0)) throw new Error('dimensions');
     const bitmap = await decodeBitmap(job.image, { imageOrientation: 'from-image' });
     const { width, height } = bitmap;
+    const resizedThumb = Math.max(width, height) > thumbEdge;
     let canvas: OffscreenCanvas;
+    let thumbCanvas: OffscreenCanvas | undefined;
     try {
         checkDimensions(width, height);
         if (crop && (crop.x + crop.size > width || crop.y + crop.size > height)) throw new Error('dimensions');
         canvas = draw(bitmap, job);
+        if (job.kind === 'prepare' && (resizedThumb || (format !== 'webp' && job.image.size > 128 * 1024))) {
+            thumbCanvas = drawThumb(bitmap);
+        }
     } finally { bitmap.close(); }
     const png = await encodePng(canvas);
-    return job.kind === 'prepare' ? { png, width, height, format } : { png };
+    if (job.kind !== 'prepare') return { png };
+    const thumb = thumbCanvas ? await encodeThumb(thumbCanvas, job.image.size, resizedThumb) : undefined;
+    return { png, ...(thumb && { thumb }), width, height, format };
 }
 
 export async function compact(blob: Blob, preserve: boolean, resize?: ImageBitmapOptions): Promise<Blob> {
@@ -567,24 +599,27 @@ export async function detachCard(result: Output, image: Blob, streamed = streams
     return result;
 }
 
-// 备份坐标基于看到的原图。用同一张转正后的位图生成头像和预览，只在有 EXIF 时重建完整原件。
+// 备份坐标基于看到的原图。用同一张转正后的位图生成头像、预览和网格缩略图，只在有 EXIF 时重建完整原件。
 async function restoreArtwork(input: Blob, frame: BackupFrame, orient: boolean): Promise<Output> {
     const bitmap = await decodeBitmap(input, { imageOrientation: 'from-image' });
     const matches = frame.width === bitmap.width && frame.height === bitmap.height;
-    let portrait: OffscreenCanvas, full: OffscreenCanvas | undefined, cover: OffscreenCanvas | undefined;
+    const resizedThumb = Math.max(frame.width, frame.height) > thumbEdge;
+    let portrait: OffscreenCanvas, full: OffscreenCanvas | undefined, cover: OffscreenCanvas | undefined, thumbCanvas: OffscreenCanvas | undefined;
     try {
         checkDimensions(bitmap.width, bitmap.height);
         if (matches) {
             portrait = draw(bitmap, { kind: 'crop', crop: frame.crop, nativeFrame: true });
             if (orient) full = draw(bitmap, { kind: 'save' });
             if (Math.max(frame.width, frame.height) > 1024 || (!orient && input.size > portraitLimit)) cover = draw(bitmap);
+            if (resizedThumb || input.size > 128 * 1024) thumbCanvas = drawThumb(bitmap);
         } else portrait = draw(bitmap);
     } finally { bitmap.close(); }
     const png = await encodePng(portrait);
     if (!matches) return { png };
     const image = full ? await encodePng(full) : input;
     const preview = cover ? await encodePng(cover) : image;
-    return { png, artwork: { ...frame, image, preview } };
+    const thumb = thumbCanvas ? await encodeThumb(thumbCanvas, image.size, resizedThumb) : undefined;
+    return { png, artwork: { ...frame, image, preview, ...(thumb && { thumb }) } };
 }
 
 export async function finishPng(job: Job, chunks: Chunks, streamed = streams(job.image)): Promise<Output> {

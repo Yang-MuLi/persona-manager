@@ -836,10 +836,10 @@ export class Library {
                 photo: result.png, preview: URL.createObjectURL(result.png),
             };
             if (result.artwork) {
-                const { image, preview, width, height, crop } = result.artwork;
+                const { image, preview, thumb, width, height, crop } = result.artwork;
                 try {
                     next.art = {
-                        source: { image, preview, width, height, format: 'png' }, crop, url: URL.createObjectURL(preview),
+                        source: { image, preview, ...(thumb ? { thumb } : {}), width, height, format: 'png' }, crop, url: URL.createObjectURL(preview),
                     };
                 } catch (error) {
                     URL.revokeObjectURL(next.preview);

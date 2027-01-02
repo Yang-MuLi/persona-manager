@@ -7,10 +7,10 @@ const folder = 'Persona-Manager';
 const base = '/user/images/' + folder + '/';
 
 export type Artwork = {
-    key: string; format: ImageFormat; width: number; height: number; crop: Crop; scaled: boolean;
+    key: string; format: ImageFormat; width: number; height: number; crop: Crop; scaled: boolean; thumb?: boolean;
 };
 export type Source = {
-    image: Blob; preview: Blob; width: number; height: number; format: ImageFormat; saved?: Artwork;
+    image: Blob; preview: Blob; thumb?: Blob; width: number; height: number; format: ImageFormat; saved?: Artwork;
 };
 export type DraftArt = { source: Source; crop: Crop; url: string };
 
@@ -19,7 +19,8 @@ export function artwork(id: string | null, refs: Record<string, Artwork> | null 
     if (!id || !refs || !Object.hasOwn(refs, id)) return;
     const art = refs[id];
     if (!art || typeof art.key !== 'string' || !/^[a-f0-9]{32}$/.test(art.key)
-        || !['png', 'jpg', 'webp'].includes(art.format) || typeof art.scaled !== 'boolean') return;
+        || !['png', 'jpg', 'webp'].includes(art.format) || typeof art.scaled !== 'boolean'
+        || (art.thumb !== undefined && typeof art.thumb !== 'boolean')) return;
     const { width, height, crop } = art;
     if (!crop || ![width, height, crop.x, crop.y, crop.size].every(Number.isSafeInteger)
         || width < 1 || height < 1 || width > 12288 || height > 12288 || width * height > 20_000_000
@@ -31,8 +32,14 @@ export function artUrl(art: Artwork, gallery = false) {
     return base + art.key + (gallery && art.scaled ? '-cover.png' : '.' + art.format);
 }
 
+// 网格卡片优先使用轻量的 420px WebP 缩略图；旧卡没有 thumb 标记时自然回退到 -cover.png 或原图。
+export function artThumbUrl(art: Artwork) {
+    return art.thumb ? base + art.key + '-thumb.webp' : undefined;
+}
+
 export function sameArt(a?: Artwork | null, b?: Artwork | null) {
     return a === b || !!a && !!b && a.key === b.key && a.format === b.format && a.scaled === b.scaled &&
+        (a.thumb ?? false) === (b.thumb ?? false) &&
         a.width === b.width && a.height === b.height && a.crop.x === b.crop.x && a.crop.y === b.crop.y && a.crop.size === b.crop.size;
 }
 
@@ -62,10 +69,10 @@ export async function readArtwork(art: Artwork, signal: AbortSignal, cover = fal
 export async function prepareSource(input: Blob | Artwork, signal: AbortSignal): Promise<Source> {
     const saved = input instanceof Blob ? undefined : input;
     const image = input instanceof Blob ? input : await readArtwork(input, signal);
-    const { png, width, height, format } = await work({ kind: 'prepare', image }, signal);
+    const { png, thumb, width, height, format } = await work({ kind: 'prepare', image }, signal);
     if (!width || !height || !format) throw new Error('badPng');
     if (saved && (width !== saved.width || height !== saved.height || format !== saved.format)) throw new Error('artMissing');
-    return { image, preview: png, width, height, format, ...(saved ? { saved } : {}) };
+    return { image, preview: png, ...(thumb ? { thumb } : {}), width, height, format, ...(saved ? { saved } : {}) };
 }
 
 function uniqueKey() {
@@ -250,6 +257,7 @@ export async function storeWithArtwork(pending: DraftArt | undefined, write: () 
     const art: Artwork = saved ? { ...saved, crop } : {
         key: uniqueKey(), width, height, format, crop,
         scaled: Math.max(width, height) > 1024 || source.image.size > 3 * 1024 * 1024,
+        ...(source.thumb ? { thumb: true } : {}),
     };
     const attempt: Attempt = { key: art.key, owner: api().powerUserSettings, files: [] };
     if (!saved) {
@@ -261,6 +269,7 @@ export async function storeWithArtwork(pending: DraftArt | undefined, write: () 
         try {
             await upload(source.image, artUrl(art), attempt);
             if (art.scaled) await upload(source.preview, artUrl(art, true), attempt);
+            if (art.thumb && source.thumb) await upload(source.thumb, artThumbUrl(art)!, attempt);
         } catch {
             return rollback(source, attempt, new Error('artSaveFail'));
         }

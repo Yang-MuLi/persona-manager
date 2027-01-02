@@ -12,8 +12,8 @@ export type Job = { image: Blob } & (
 // 复用标记只在 imageBatch 的串行任务中使用。每个批次拥有自己的线程。
 export type Request = Job & { keepImage?: boolean; reuseImage?: boolean; keepBook?: boolean; reuseBook?: string };
 export type Output = {
-    png: Blob; card?: Extract; width?: number; height?: number; format?: ImageFormat;
-    artwork?: BackupFrame & { image: Blob; preview: Blob }; crc32?: number;
+    png: Blob; thumb?: Blob; card?: Extract; width?: number; height?: number; format?: ImageFormat;
+    artwork?: BackupFrame & { image: Blob; preview: Blob; thumb?: Blob }; crc32?: number;
 };
 const channel = globalThis as unknown as {
     onmessage: (e: MessageEvent<Request>) => void;

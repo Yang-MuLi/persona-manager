@@ -1,7 +1,7 @@
 import { button, icon, make, type Glyph } from './dom.js';
 import { api, current, linkedPreferences, links, type Lock } from './host.js';
 import { chatLoading, connectionConflicts, hasPendingExtras, matchesSelection, pendingExtras, recoverExtras, selectionPending, stillSameChat } from './connections.js';
-import { artwork, artUrl } from './art.js';
+import { artThumbUrl, artwork, artUrl } from './art.js';
 import type { Label } from './labels.js';
 import type { Library } from './library.js';
 import { cardExtras, characterCount } from './profile.js';
@@ -95,11 +95,18 @@ export function reviewExtras(s: Library) {
         if (info.limited || (illustration && !art)) preview.append(make('p', 'pmx-warning', s.tr('invalidProfile')));
         if (art) {
             const image = make('img'), scale = Math.min(1, 168 / Math.max(art.width, art.height));
+            const links = [artThumbUrl(art), artUrl(art, true)].filter((url, index, list): url is string => !!url && list.indexOf(url) === index);
             image.width = Math.max(1, Math.round(art.width * scale));
             image.height = Math.max(1, Math.round(art.height * scale));
             image.alt = s.tr('viewArt');
-            image.onerror = () => image.replaceWith(make('p', 'pmx-warning', s.tr('artMissing')));
-            image.src = artUrl(art, true);
+            image.decoding = 'async';
+            let position = 0;
+            image.onerror = () => {
+                const next = links[++position];
+                if (next) image.src = next;
+                else image.replaceWith(make('p', 'pmx-warning', s.tr('artMissing')));
+            };
+            image.src = links[0]!;
             preview.append(image);
         }
     };

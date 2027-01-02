@@ -3191,3 +3191,54 @@ for (const phase of ['before-ack', 'during-read']) {
         assert.equal(reads, phase === 'during-read' ? 1 : 0);
     });
 }
+
+test('grid uses webp thumbs for custom artwork, keeps native portraits sharp, observes small libraries, and editor uses persona thumbnails', async t => {
+    const { ctx, ui } = setup(t, [{ name: 'A-WithThumb' }, { name: 'B-LegacyArt' }, { name: 'C-NativeOnly' }]);
+    const { artThumbUrl, artUrl } = await import('../dist/art.js');
+    const { noteAvatarOverwrite, portrait } = await import('../dist/host.js');
+    const withThumb = { key: 'aa'.repeat(16), format: 'png', width: 1024, height: 1536, crop: { x: 0, y: 0, size: 512 }, scaled: true, thumb: true };
+    const legacyArt = { key: 'bb'.repeat(16), format: 'png', width: 1024, height: 1536, crop: { x: 0, y: 0, size: 512 }, scaled: true };
+    ctx.extensionSettings.personaManager.illustrations = { '0.png': withThumb, '1.png': legacyArt };
+
+    const observed = [];
+    let callback;
+    replaceGlobal(t, 'IntersectionObserver', class {
+        constructor(fn) { callback = fn; }
+        observe(node) { observed.push(node); }
+        unobserve() {}
+        disconnect() {}
+    });
+
+    ui.grid = true;
+    ui.draw();
+    const covers = ui.panel.querySelectorAll('.pmx-cover').map(node => node.querySelector('img'));
+    assert.equal(covers.length, 3);
+    assert.equal(observed.length, 3);
+    for (const img of covers) {
+        assert.ok(!img.src);
+        assert.equal(img.fetchPriority, 'low');
+    }
+    assert.equal(covers[0].dataset.cover, artThumbUrl(withThumb));
+    assert.equal(covers[1].dataset.cover, artUrl(legacyArt, true));
+    assert.equal(covers[2].dataset.cover, portrait('2.png'));
+
+    callback(covers.map(target => ({ isIntersecting: true, target })), { unobserve() {} });
+    assert.equal(covers[0].src, artThumbUrl(withThumb));
+    covers[0].onerror();
+    assert.equal(covers[0].src, artUrl(withThumb, true));
+    covers[0].onerror();
+    assert.equal(covers[0].src, portrait('0.png'));
+    covers[0].onerror();
+    assert.equal(covers[0].hidden, true);
+
+    const face = ui.panel.querySelector('.pmx-face').querySelector('img');
+    assert.match(face.src, /^\/thumbnail\?type=persona&file=0\.png$/);
+    face.onerror();
+    assert.equal(face.src, portrait('0.png'));
+    face.onerror();
+    assert.equal(face.hidden, true);
+
+    noteAvatarOverwrite('0.png');
+    ui.draw();
+    assert.equal(ui.panel.querySelector('.pmx-face').querySelector('img').src, portrait('0.png'));
+});

@@ -22,7 +22,7 @@ test('the editor keeps its only character and token count visible on narrow scre
 
 test('theme colors come from the host, without redefining its variables', () => {
     for (const key of ['BodyColor', 'BlurTintColor', 'BorderColor', 'EmColor',
-        'QuoteColor', 'UnderlineColor', 'ShadowColor', 'BlurStrength']) {
+        'QuoteColor', 'UnderlineColor', 'ShadowColor']) {
         assert.ok(css.includes('var(--SmartTheme' + key), key);
     }
     assert.doesNotMatch(css, /--(?:SmartTheme\w+|mainFontFamily)\s*:/);
@@ -47,12 +47,15 @@ test('local theme variables have definitions and no circular references', () => 
     for (const ref of refs(css)) visit(ref);
 });
 
-test('the manager respects the native no-blur mode for both dialog layers', () => {
+test('dialog backdrops use a tinted scrim without full-screen blur, and no-blur keeps panel backing', () => {
     const rules = Array.from(css.matchAll(/([^{}]+)\{([^{}]*)\}/g));
+    const hasRule = (selector, pattern) => rules.some(([, selectors, values]) =>
+        selectors.split(',').some(item => item.trim() === selector) && pattern.test(values));
+    assert.doesNotMatch(css, /backdrop-filter\s*:/);
     for (const target of ['#pmx-window::backdrop', '#pmx-window .pmx-pop::backdrop']) {
-        const hasRule = (selector, pattern) => rules.some(([, selectors, values]) =>
-            selectors.split(',').some(item => item.trim() === selector) && pattern.test(values));
-        assert.ok(hasRule(target, /backdrop-filter:\s*blur\([^;]*--SmartThemeBlurStrength/), target);
-        assert.ok(hasRule('body.no-blur ' + target, /backdrop-filter:\s*none/), target);
+        assert.ok(hasRule(target, /background:\s*var\(--black50a\b/), target);
+    }
+    for (const target of ['body.no-blur #pmx-window', 'body.no-blur #pmx-window .pmx-pop']) {
+        assert.ok(hasRule(target, /background-image:\s*linear-gradient\(var\(--pmx-backing\)/), target);
     }
 });
